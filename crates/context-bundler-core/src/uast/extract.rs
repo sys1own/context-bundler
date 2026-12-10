@@ -15,8 +15,9 @@ use crate::crypto::{commit_jcs_value, domain_blake3_hex, DOMAIN_UAST_BODY, DOMAI
 use crate::firewall::entropy::{scrub_string_literal, scrub_text_tier1};
 use crate::firewall::host_path::sanitize_host_paths;
 use crate::uast::{
-    normalize_single_line, truncate_chars, FileUast, ImportSpec, LanguageId, ParamSpec,
-    ParseDiagnostics, ParseStatus, RawReference, RefKind, Span, SymbolDecl, SymbolKind, Visibility,
+    classify_file_role, normalize_single_line, truncate_chars, FileUast, ImportSpec, LanguageId,
+    ParamSpec, ParseDiagnostics, ParseStatus, RawReference, RefKind, Span, SymbolDecl, SymbolKind,
+    Visibility,
 };
 
 fn ts_language(lang: LanguageId) -> Option<Language> {
@@ -151,6 +152,9 @@ fn compute_cyclomatic_complexity(root: Node<'_>) -> u16 {
 struct ScopeFrame {
     symbol_id: String,
     qualname: String,
+    kind: SymbolKind,
+    in_pymethods_impl: bool,
+    in_cfg_test: bool,
     end_byte: usize,
 }
 
@@ -166,6 +170,7 @@ pub fn extract_treesitter(
         return FileUast {
             rel_path: rel_path.to_owned(),
             language,
+            role: classify_file_role(rel_path, language),
             parse_status: ParseStatus::FallbackLexical,
             loc,
             byte_size,
@@ -188,6 +193,7 @@ pub fn extract_treesitter(
         return FileUast {
             rel_path: rel_path.to_owned(),
             language,
+            role: classify_file_role(rel_path, language),
             parse_status: ParseStatus::FallbackLexical,
             loc,
             byte_size,
@@ -210,6 +216,7 @@ pub fn extract_treesitter(
         return FileUast {
             rel_path: rel_path.to_owned(),
             language,
+            role: classify_file_role(rel_path, language),
             parse_status: ParseStatus::FallbackLexical,
             loc,
             byte_size,
@@ -332,13 +339,29 @@ pub fn extract_treesitter(
                         | SymbolKind::Module
                 );
                 if pushes_scope {
+                    let in_pymethods_impl = sym.decorators_or_attrs.iter().any(|d| {
+                        d.contains("pymethods") || d.contains("napi") || d.contains("wasm_bindgen")
+                    }) || scope_stack
+                        .last()
+                        .is_some_and(|f| f.in_pymethods_impl);
+                    let in_cfg_test = sym
+                        .decorators_or_attrs
+                        .iter()
+                        .any(|d| d.contains("cfg(test)"))
+                        || scope_stack.last().is_some_and(|f| f.in_cfg_test);
                     scope_stack.push(ScopeFrame {
                         symbol_id: sym.symbol_id.clone(),
                         qualname: sym.qualname.clone(),
+                        kind: sym.kind,
+                        in_pymethods_impl,
+                        in_cfg_test,
                         end_byte: node.end_byte(),
                     });
                 }
-                symbols.push(sym);
+                // Inline Rust `#[cfg(test)] mod tests { ... }` scopes are pushed for tracking only
+                if !(sym.kind == SymbolKind::Module && sym.name.starts_with("mod:")) {
+                    symbols.push(sym);
+                }
             }
 
             let enclosing_sym = scope_stack
@@ -381,6 +404,7 @@ pub fn extract_treesitter(
     FileUast {
         rel_path: rel_path.to_owned(),
         language,
+        role: classify_file_role(rel_path, language),
         parse_status,
         loc,
         byte_size,
@@ -653,8 +677,17 @@ fn extract_symbol_decl(
                 )
             }
             "function_definition" => {
+                // Suppress nested local helper closures inside functions/methods (Fix 6)
+                if scope_stack
+                    .last()
+                    .is_some_and(|f| matches!(f.kind, SymbolKind::Function | SymbolKind::Method))
+                {
+                    return None;
+                }
                 let name = field_text(node, "name", src)?;
-                let in_class = scope_stack.last().is_some();
+                let in_class = scope_stack
+                    .last()
+                    .is_some_and(|f| f.kind == SymbolKind::Class);
                 let sk = if in_class {
                     SymbolKind::Method
                 } else {
@@ -677,14 +710,27 @@ fn extract_symbol_decl(
             "function_item" => {
                 let name = field_text(node, "name", src)?;
                 let txt = node_text(node, src);
-                let vis = rust_visibility(txt);
+                let mut vis = rust_visibility(txt);
                 let is_a = txt.contains("async fn ");
-                let sk = if scope_stack.last().is_some() {
+                let in_impl = scope_stack
+                    .last()
+                    .is_some_and(|f| f.qualname.starts_with("impl:"));
+                let in_pymethods = scope_stack.last().is_some_and(|f| f.in_pymethods_impl);
+                if in_pymethods {
+                    vis = Visibility::Public;
+                }
+                let sk = if in_impl {
                     SymbolKind::Method
                 } else {
                     SymbolKind::Function
                 };
-                (sk, Some(name), is_a, vis, vis == Visibility::Public)
+                (
+                    sk,
+                    Some(name),
+                    is_a,
+                    vis,
+                    vis == Visibility::Public || in_pymethods,
+                )
             }
             "struct_item" => {
                 let name = field_text(node, "name", src)?;
@@ -753,7 +799,15 @@ fn extract_symbol_decl(
             }
             "impl_item" => {
                 let ty = field_text(node, "type", src)?;
-                let clean_ty = ty.split('<').next().unwrap_or(&ty).trim().to_owned();
+                let clean_ty = ty
+                    .split('<')
+                    .next()
+                    .unwrap_or(&ty)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&ty)
+                    .trim()
+                    .to_owned();
                 if clean_ty.is_empty() {
                     return None;
                 }
@@ -762,6 +816,16 @@ fn extract_symbol_decl(
                     Some(format!("impl:{clean_ty}")),
                     false,
                     Visibility::CrateOrPackage,
+                    false,
+                )
+            }
+            "mod_item" if node.child_by_field_name("body").is_some() => {
+                let name = field_text(node, "name", src)?;
+                (
+                    SymbolKind::Module,
+                    Some(format!("mod:{name}")),
+                    false,
+                    Visibility::Private,
                     false,
                 )
             }
@@ -955,8 +1019,12 @@ fn extract_symbol_decl(
         return None;
     }
 
-    // Build qualname and parent_symbol_id
-    let (parent_symbol_id, qualname) = if let Some(parent) = scope_stack.last() {
+    // Build qualname and parent_symbol_id (skip synthetic `mod:` containers from qualname)
+    let (parent_symbol_id, qualname) = if let Some(parent) = scope_stack
+        .iter()
+        .rev()
+        .find(|f| !f.qualname.starts_with("mod:"))
+    {
         let p_qual = parent
             .qualname
             .strip_prefix("impl:")
@@ -967,17 +1035,36 @@ fn extract_symbol_decl(
     };
     let symbol_id = format!("{rel_path}::{qualname}");
 
-    // Collect decorators / Rust attributes
-    let decorators_or_attrs = collect_decorators_or_attrs(lang, node, src, redaction_count);
+    // Collect decorators / Rust attributes and inherit enclosing #[cfg(test)] / #[pymethods]
+    let mut decorators_or_attrs = collect_decorators_or_attrs(lang, node, src, redaction_count);
+    if scope_stack.last().is_some_and(|f| f.in_cfg_test)
+        && !decorators_or_attrs.iter().any(|d| d.contains("cfg(test)"))
+    {
+        decorators_or_attrs.push("#[cfg(test)]".to_owned());
+    }
+    if scope_stack.last().is_some_and(|f| f.in_pymethods_impl)
+        && !decorators_or_attrs.iter().any(|d| d.contains("pymethods"))
+    {
+        decorators_or_attrs.push("#[pymethods]".to_owned());
+    }
 
-    // Promote Rust #[pyfunction] / #[pyclass] / #[pymodule] / #[no_mangle] / extern "C" as exported
+    // Promote Rust #[py*] / FFI / Python route & CLI decorators as exported
     if decorators_or_attrs.iter().any(|d| {
         d.contains("pyfunction")
             || d.contains("pyclass")
             || d.contains("pymodule")
+            || d.contains("pymethods")
             || d.contains("wasm_bindgen")
             || d.contains("napi")
             || d.contains("no_mangle")
+            || d.contains(".command(")
+            || d.contains(".get(")
+            || d.contains(".post(")
+            || d.contains(".put(")
+            || d.contains(".delete(")
+            || d.contains(".patch(")
+            || d.contains(".route(")
+            || d.contains(".websocket(")
     }) {
         is_exported = true;
         visibility = Visibility::Public;
@@ -1221,14 +1308,23 @@ fn extract_first_string_arg(call_node: Node<'_>, src: &[u8]) -> String {
         return String::new();
     };
     let mut c = args_node.walk();
-    if let Some(child) = args_node.named_children(&mut c).next() {
-        let k = child.kind();
+    for child in args_node.named_children(&mut c) {
+        let target = if child.kind() == "keyword_argument" {
+            child.child_by_field_name("value").unwrap_or(child)
+        } else {
+            child
+        };
+        let k = target.kind();
         if k.contains("string")
             || k == "template_string"
             || k == "interpreted_string_literal"
             || k == "raw_string_literal"
         {
-            return strip_quotes(node_text(child, src));
+            return strip_quotes(node_text(target, src));
+        }
+        // Only inspect first 2 arguments (e.g. include_router(router, prefix="/api/v1"))
+        if child.kind() != "identifier" && child.kind() != "attribute" {
+            break;
         }
     }
     String::new()

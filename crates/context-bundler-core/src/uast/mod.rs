@@ -30,7 +30,21 @@ pub enum LanguageId {
     Yaml,
     Sql,
     Dockerfile,
+    Html,
+    Markdown,
+    LaTeX,
     UnknownText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FileRole {
+    #[default]
+    Production,
+    Test,
+    Docs,
+    ConfigManifest,
+    Fixture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +170,8 @@ pub struct ParseDiagnostics {
 pub struct FileUast {
     pub rel_path: String,
     pub language: LanguageId,
+    #[serde(default)]
+    pub role: FileRole,
     pub parse_status: ParseStatus,
     pub loc: u32,
     pub byte_size: u64,
@@ -194,6 +210,9 @@ pub fn detect_language(rel_path: &str) -> LanguageId {
             "json" => LanguageId::Json,
             "yml" | "yaml" => LanguageId::Yaml,
             "sql" => LanguageId::Sql,
+            "html" | "htm" => LanguageId::Html,
+            "md" | "markdown" | "mdx" => LanguageId::Markdown,
+            "tex" | "sty" | "cls" | "bib" => LanguageId::LaTeX,
             _ => LanguageId::UnknownText,
         }
     } else {
@@ -201,7 +220,77 @@ pub fn detect_language(rel_path: &str) -> LanguageId {
     }
 }
 
-/// Extract `# INVARIANT:` / `// INVARIANT:` / `// !INV` lines from source text.
+/// Deterministic classification of a file into `Production`, `Test`, `Docs`, `ConfigManifest`, or `Fixture`.
+pub fn classify_file_role(rel_path: &str, language: LanguageId) -> FileRole {
+    let lower = rel_path.to_ascii_lowercase();
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+
+    if lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || lower.starts_with("test/")
+        || lower.contains("/test/")
+        || fname.starts_with("test_")
+        || fname.ends_with("_test.py")
+        || fname.ends_with("_test.go")
+        || fname.ends_with("_test.rs")
+        || fname.contains(".test.")
+        || fname.contains(".spec.")
+    {
+        if matches!(
+            language,
+            LanguageId::Json | LanguageId::Yaml | LanguageId::UnknownText
+        ) {
+            return FileRole::Fixture;
+        }
+        return FileRole::Test;
+    }
+
+    if lower.contains("/fixtures/")
+        || lower.starts_with("fixtures/")
+        || lower.contains("/testdata/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/snapshots/")
+        || lower.contains("/goldens/")
+        || fname.ends_with(".csv")
+        || fname.ends_with(".tsv")
+    {
+        return FileRole::Fixture;
+    }
+
+    if matches!(language, LanguageId::Markdown | LanguageId::LaTeX)
+        || lower.starts_with("docs/")
+        || lower.contains("/docs/")
+        || lower.starts_with("paper/")
+        || lower.starts_with("papers/")
+        || fname.starts_with("readme")
+        || fname.starts_with("changelog")
+        || fname.starts_with("license")
+        || fname.starts_with("contributing")
+        || fname.ends_with(".rst")
+        || (fname.ends_with(".txt") && fname != "cmakelists.txt" && fname != "requirements.txt")
+    {
+        return FileRole::Docs;
+    }
+
+    if matches!(
+        language,
+        LanguageId::Toml | LanguageId::Yaml | LanguageId::Json | LanguageId::Dockerfile
+    ) || fname == "makefile"
+        || fname == "gnumakefile"
+        || fname == "justfile"
+        || fname.ends_with(".just")
+        || fname == "cmakelists.txt"
+        || fname == "requirements.txt"
+        || lower.starts_with(".github/")
+    {
+        return FileRole::ConfigManifest;
+    }
+
+    FileRole::Production
+}
+
+/// Extract `# INVARIANT:` / `// INVARIANT:` / `// SAFETY:` / `// CONTRACT:` / `// !INV` lines.
 pub fn extract_invariant_comments(content: &str) -> (Vec<String>, u32) {
     let mut invariants = Vec::new();
     let mut redactions = 0u32;
@@ -209,7 +298,8 @@ pub fn extract_invariant_comments(content: &str) -> (Vec<String>, u32) {
         let trimmed = line.trim();
         let is_inv = trimmed.contains("INVARIANT:")
             || trimmed.contains("!INV")
-            || trimmed.contains("SAFETY:");
+            || trimmed.contains("SAFETY:")
+            || trimmed.contains("CONTRACT:");
         if is_inv
             && (trimmed.starts_with('#')
                 || trimmed.starts_with("//")
@@ -247,6 +337,7 @@ pub fn normalize_single_line(s: &str, max_chars: usize) -> String {
 /// Parse a single admitted file into a canonical `FileUast` with two-tier BLAKE3 hashes.
 pub fn parse_file_uast(rel_path: &str, byte_size: u64, content: &str) -> FileUast {
     let language = detect_language(rel_path);
+    let role = classify_file_role(rel_path, language);
     let loc = content.lines().count() as u32;
     let approx_tokens = (content.len() as u64).div_ceil(4).min(u32::MAX as u64) as u32;
     let (invariants, inv_redactions) = extract_invariant_comments(content);
@@ -274,7 +365,8 @@ pub fn parse_file_uast(rel_path: &str, byte_size: u64, content: &str) -> FileUas
             | LanguageId::Json
             | LanguageId::Yaml
             | LanguageId::Sql
-            | LanguageId::Dockerfile => manifests::extract_manifest(
+            | LanguageId::Dockerfile
+            | LanguageId::Html => manifests::extract_manifest(
                 rel_path,
                 language,
                 byte_size,
@@ -282,12 +374,20 @@ pub fn parse_file_uast(rel_path: &str, byte_size: u64, content: &str) -> FileUas
                 approx_tokens,
                 content,
             ),
-            LanguageId::UnknownText => {
-                manifests::extract_text_artifact(rel_path, byte_size, loc, approx_tokens, content)
+            LanguageId::Markdown | LanguageId::LaTeX | LanguageId::UnknownText => {
+                manifests::extract_text_artifact(
+                    rel_path,
+                    language,
+                    byte_size,
+                    loc,
+                    approx_tokens,
+                    content,
+                )
             }
         }
     };
 
+    uast.role = role;
     uast.invariants = invariants;
     uast.redaction_count = uast.redaction_count.saturating_add(inv_redactions);
 
@@ -492,6 +592,7 @@ fn fallback_lexical_parse(
     FileUast {
         rel_path: rel_path.to_owned(),
         language,
+        role: classify_file_role(rel_path, language),
         parse_status: ParseStatus::FallbackLexical,
         loc,
         byte_size,

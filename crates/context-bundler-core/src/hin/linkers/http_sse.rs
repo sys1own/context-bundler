@@ -100,6 +100,18 @@ impl BoundaryLinker for HttpSseLinker {
                 }
             }
 
+            // Discover FastAPI APIRouter(prefix=...) in this file
+            let mut file_router_prefix = String::new();
+            for r in &f.references {
+                let t = r.target_expr.to_ascii_lowercase();
+                if (t == "apirouter" || t.ends_with(".apirouter") || t.ends_with("include_router"))
+                    && r.literal_arg0.starts_with('/')
+                {
+                    file_router_prefix = r.literal_arg0.trim_end_matches('/').to_owned();
+                    break;
+                }
+            }
+
             // Decorator/attribute-based routes (FastAPI, Flask, Actix-Web, OpenAPI)
             for s in &f.symbols {
                 for dec in &s.decorators_or_attrs {
@@ -109,7 +121,14 @@ impl BoundaryLinker for HttpSseLinker {
                             .map_or("GET", |m| m.as_str())
                             .to_ascii_uppercase();
                         let raw_path = caps.get(2).map_or("/", |m| m.as_str());
-                        let (norm, was_param) = canonicalize_route_path(raw_path);
+                        let composed_path = if !file_router_prefix.is_empty()
+                            && !raw_path.starts_with(&file_router_prefix)
+                        {
+                            format!("{file_router_prefix}{raw_path}")
+                        } else {
+                            raw_path.to_owned()
+                        };
+                        let (norm, was_param) = canonicalize_route_path(&composed_path);
                         let is_sse = verb == "WEBSOCKET"
                             || raw_path.contains("stream")
                             || raw_path.contains("events")

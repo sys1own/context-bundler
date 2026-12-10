@@ -14,25 +14,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::hin::analytics::GraphAnalytics;
 use crate::hin::{CodeHinGraph, HinEdgeKind};
-use crate::uast::FileUast;
+use crate::uast::{FileRole, FileUast};
 
 pub const LEIDEN_SEED: u64 = 0x494E_5641_525F_4347;
-pub const INITIAL_GAMMA: f64 = 0.15;
-pub const DIR_COHESION_WEIGHT: f64 = 0.35;
+pub const INITIAL_GAMMA: f64 = 0.08;
+pub const DIR_COHESION_WEIGHT: f64 = 0.50;
 pub const MAX_CLUSTER_TOKENS: u32 = 3_800;
 pub const MAX_CLUSTER_FILES: usize = 25;
-pub const MIN_CLUSTER_TOKENS: u32 = 300;
+pub const MIN_CLUSTER_TOKENS: u32 = 450;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubsystemCluster {
     pub cluster_id: String,
     pub dominant_dir: String,
     pub files: Vec<String>,
     pub approx_tokens: u32,
     pub parent_subsystem: String,
+    #[serde(default)]
+    pub centrality_score: f64,
 }
 
-/// Partition files into bounded, internally connected, deterministic Leiden CPM clusters.
+/// Partition production files into bounded, internally connected, cohesive Leiden CPM clusters
+/// sorted strictly by descending aggregate centrality (Fix 1 & Fix 2).
+/// `Test`, `Docs`, and `Fixture` files are excluded from LLM clustering and summarized separately.
 pub fn partition_leiden_cpm(
     hin: &CodeHinGraph,
     files: &[FileUast],
@@ -42,7 +46,20 @@ pub fn partition_leiden_cpm(
         return vec![];
     }
 
-    let mut sorted_files: Vec<&FileUast> = files.iter().collect();
+    // Filter to Production files (fallback to Production + ConfigManifest if repo has no code files)
+    let mut sorted_files: Vec<&FileUast> = files
+        .iter()
+        .filter(|f| f.role == FileRole::Production)
+        .collect();
+    if sorted_files.is_empty() {
+        sorted_files = files
+            .iter()
+            .filter(|f| matches!(f.role, FileRole::Production | FileRole::ConfigManifest))
+            .collect();
+    }
+    if sorted_files.is_empty() {
+        return vec![];
+    }
     sorted_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     let n = sorted_files.len();
 
@@ -169,17 +186,32 @@ pub fn partition_leiden_cpm(
             };
             let cluster_id = format!("C_{dir_slug}__{anchor_stem}");
             let parent_subsystem = dominant_dir.split('/').next().unwrap_or("root").to_owned();
+            // Aggregate centrality: 0.65 * max + 0.35 * avg across member files
+            let mut max_c = 0.0_f64;
+            let mut sum_c = 0.0_f64;
+            for p in &member_paths {
+                let c = analytics.file_scores.get(p).map_or(0.0, |a| a.centrality);
+                max_c = max_c.max(c);
+                sum_c += c;
+            }
+            let avg_c = if member_paths.is_empty() {
+                0.0
+            } else {
+                sum_c / (member_paths.len() as f64)
+            };
+            let centrality_score = 0.65 * max_c + 0.35 * avg_c;
             SubsystemCluster {
                 cluster_id,
                 dominant_dir,
                 files: member_paths,
                 approx_tokens,
                 parent_subsystem,
+                centrality_score,
             }
         })
         .collect();
 
-    // Sort deterministically and ensure unique cluster IDs
+    // Ensure unique cluster IDs deterministically first
     clusters.sort_by(|a, b| a.files.first().cmp(&b.files.first()));
     let mut seen_ids: HashMap<String, usize> = HashMap::new();
     for c in &mut clusters {
@@ -189,6 +221,13 @@ pub fn partition_leiden_cpm(
             c.cluster_id = format!("{}_{}", c.cluster_id, *cnt);
         }
     }
+
+    // Sort clusters strictly by descending aggregate centrality (tie-break by cluster_id) (Fix 1)
+    clusters.sort_by(|a, b| {
+        b.centrality_score
+            .total_cmp(&a.centrality_score)
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    });
 
     clusters
 }
@@ -407,18 +446,22 @@ fn coalesce_micro_clusters(
             merged_any = true;
         }
 
-        // Fallback pass: coalesce remaining small disconnected micro-clusters (< 900 tokens)
-        // sharing the same dominant directory or top-level prefix within token/file caps.
+        // Fallback pass: coalesce remaining singleton/small clusters (<= 2 files or < 1800 tokens)
+        // sharing the same directory, parent package, or top-level prefix within token/file caps.
+        // Targets ~15-45 cohesive production clusters on 150-500 file repos (Fix 2).
         if !merged_any {
             let mut dir_merge: Option<(usize, usize)> = None;
             'outer: for ci in 0..clusters.len() {
                 let tok_c: u32 = clusters[ci].iter().map(|&i| file_tokens[i]).sum();
-                if tok_c >= 900 {
+                if clusters[ci].len() > 3 && tok_c >= 1_800 {
                     continue;
                 }
                 let c_path = &sorted_files[clusters[ci][0]].rel_path;
                 let c_dir = c_path.rsplit_once('/').map_or(".", |(d, _)| d);
+                let c_pkg = two_level_prefix(c_path);
                 let c_top = c_path.split('/').next().unwrap_or(".");
+                // Prefer exact same directory, then 2-level package prefix, then top-level dir
+                let mut best_match: Option<(usize, u8)> = None;
                 for cj in (ci + 1)..clusters.len() {
                     let tok_j: u32 = clusters[cj].iter().map(|&i| file_tokens[i]).sum();
                     if tok_c + tok_j > MAX_CLUSTER_TOKENS
@@ -428,11 +471,29 @@ fn coalesce_micro_clusters(
                     }
                     let j_path = &sorted_files[clusters[cj][0]].rel_path;
                     let j_dir = j_path.rsplit_once('/').map_or(".", |(d, _)| d);
+                    let j_pkg = two_level_prefix(j_path);
                     let j_top = j_path.split('/').next().unwrap_or(".");
-                    if c_dir == j_dir || (c_top == j_top && tok_j < 1500) {
-                        dir_merge = Some((ci, cj));
-                        break 'outer;
+                    let rank = if c_dir == j_dir {
+                        Some(0u8)
+                    } else if c_pkg == j_pkg {
+                        Some(1u8)
+                    } else if c_top == j_top && (clusters[ci].len() <= 2 || tok_c < 900) {
+                        Some(2u8)
+                    } else {
+                        None
+                    };
+                    if let Some(r) = rank {
+                        if best_match.is_none_or(|(_, br)| r < br) {
+                            best_match = Some((cj, r));
+                            if r == 0 {
+                                break;
+                            }
+                        }
                     }
+                }
+                if let Some((cj, _)) = best_match {
+                    dir_merge = Some((ci, cj));
+                    break 'outer;
                 }
             }
             if let Some((src_i, dst_j)) = dir_merge {
@@ -450,6 +511,18 @@ fn coalesce_micro_clusters(
     }
 
     clusters
+}
+
+fn two_level_prefix(path: &str) -> &str {
+    let mut slashes = path.match_indices('/');
+    let _ = slashes.next();
+    if let Some((idx, _)) = slashes.next() {
+        &path[..idx]
+    } else if let Some((idx, _)) = path.rsplit_once('/') {
+        idx
+    } else {
+        "."
+    }
 }
 
 fn compute_dominant_dir(paths: &[String]) -> String {

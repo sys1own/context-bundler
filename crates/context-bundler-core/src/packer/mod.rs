@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tiktoken_rs::{cl100k_base, CoreBPE};
 
 use crate::hin::analytics::GraphAnalytics;
-use crate::uast::FileUast;
+use crate::uast::{FileRole, FileUast, SymbolDecl, SymbolKind};
 
 static BPE: LazyLock<Option<CoreBPE>> = LazyLock::new(|| cl100k_base().ok());
 
@@ -125,7 +125,39 @@ fn build_file_choices(file: &FileUast, centrality: f64, is_focused: bool) -> Vec
     undominated
 }
 
-/// Render a single file's structural representation at the chosen fidelity level.
+fn is_test_symbol(s: &SymbolDecl) -> bool {
+    s.decorators_or_attrs
+        .iter()
+        .any(|d| d.contains("test") || d.contains("cfg(test)"))
+        || s.name.starts_with("test_")
+}
+
+fn symbol_rank_tier(kind: SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Class
+        | SymbolKind::Struct
+        | SymbolKind::TraitInterface
+        | SymbolKind::Enum
+        | SymbolKind::RouteHandler
+        | SymbolKind::CliCommand
+        | SymbolKind::SchemaTable => 0,
+        SymbolKind::Function | SymbolKind::Method => 1,
+        SymbolKind::TypeAlias | SymbolKind::Macro | SymbolKind::Module | SymbolKind::ConfigKey => 2,
+        SymbolKind::Constant => 3,
+    }
+}
+
+fn split_numbered_prefix(name: &str) -> Option<(&str, u32)> {
+    let (prefix, digits) = name.rsplit_once('_')?;
+    if !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let num = digits.parse::<u32>().ok()?;
+        Some((prefix, num))
+    } else {
+        None
+    }
+}
+
+/// Render a single file's structural representation at the chosen fidelity level (Fix 6c).
 pub fn render_file_block(file: &FileUast, fidelity: FidelityLevel) -> String {
     if fidelity == FidelityLevel::Omitted {
         return String::new();
@@ -160,35 +192,90 @@ pub fn render_file_block(file: &FileUast, fidelity: FidelityLevel) -> String {
     }
 
     let max_syms = match fidelity {
-        FidelityLevel::SignatureOnly => 10,
+        FidelityLevel::SignatureOnly => 12,
         FidelityLevel::InterfaceAndDocs => 24,
         FidelityLevel::FullDetail => 64,
         FidelityLevel::Omitted => 0,
     };
 
-    // Prioritize exported non-test symbols over internal/test/synthetic impl containers
-    let mut ordered_syms: Vec<&crate::uast::SymbolDecl> = file
+    let non_test_exists = file
         .symbols
         .iter()
-        .filter(|s| !s.name.starts_with("impl:"))
+        .any(|s| !s.name.starts_with("impl:") && !is_test_symbol(s));
+    let mut eligible: Vec<&SymbolDecl> = file
+        .symbols
+        .iter()
+        .filter(|s| {
+            if s.name.starts_with("impl:") {
+                return false;
+            }
+            if file.role != FileRole::Test && non_test_exists && is_test_symbol(s) {
+                return false;
+            }
+            true
+        })
         .collect();
-    ordered_syms.sort_by_key(|s| {
-        let is_test =
-            s.decorators_or_attrs.iter().any(|d| d.contains("test")) || s.name.starts_with("test_");
-        (is_test, !s.is_exported, s.span.start_line)
-    });
 
+    // Detect repetitive numbered function families (e.g. ext_01..ext_52, gate_ew_01..gate_ew_28)
+    let mut numbered_groups: HashMap<String, Vec<&SymbolDecl>> = HashMap::new();
+    for &s in &eligible {
+        if matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+            if let Some((pref, _)) = split_numbered_prefix(&s.name) {
+                numbered_groups.entry(pref.to_owned()).or_default().push(s);
+            }
+        }
+    }
+    let collapsed_prefixes: std::collections::HashSet<String> = numbered_groups
+        .iter()
+        .filter(|(_, v)| v.len() >= 5)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut collapsed_summaries: Vec<String> = Vec::new();
+    if !collapsed_prefixes.is_empty() {
+        let mut sorted_prefs: Vec<&String> = collapsed_prefixes.iter().collect();
+        sorted_prefs.sort();
+        for pref in sorted_prefs {
+            if let Some(members) = numbered_groups.get(pref) {
+                let first_name = &members.first().unwrap().name;
+                let last_name = &members.last().unwrap().name;
+                collapsed_summaries.push(format!(
+                    "- `{first_name}..{last_name}` ({} numbered functions)\n",
+                    members.len()
+                ));
+            }
+        }
+        eligible.retain(|s| {
+            if matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+                if let Some((pref, _)) = split_numbered_prefix(&s.name) {
+                    return !collapsed_prefixes.contains(pref);
+                }
+            }
+            true
+        });
+    }
+
+    let has_non_const = eligible.iter().any(|s| s.kind != SymbolKind::Constant);
+    eligible.sort_by_key(|s| (!s.is_exported, symbol_rank_tier(s.kind), s.span.start_line));
+
+    let total_eligible = eligible.len();
     let mut shown = 0usize;
-    for sym in &ordered_syms {
+    let mut consts_shown = 0usize;
+    let mut skipped_consts = 0usize;
+
+    for sym in &eligible {
         if fidelity == FidelityLevel::SignatureOnly && !sym.is_exported {
             continue;
         }
+        if sym.kind == SymbolKind::Constant && has_non_const && consts_shown >= 3 {
+            skipped_consts += 1;
+            continue;
+        }
         if shown >= max_syms {
-            let rem = ordered_syms.len().saturating_sub(shown);
-            if rem > 0 {
-                out.push_str(&format!("- *(+{rem} more symbols)*\n"));
-            }
             break;
+        }
+        if sym.kind == SymbolKind::Constant {
+            consts_shown += 1;
         }
         if fidelity == FidelityLevel::FullDetail && !sym.decorators_or_attrs.is_empty() {
             out.push_str(&format!(
@@ -208,6 +295,19 @@ pub fn render_file_block(file: &FileUast, fidelity: FidelityLevel) -> String {
             out.push_str(&format!("  - {}\n", sym.docstring));
         }
         shown += 1;
+    }
+
+    for summary in &collapsed_summaries {
+        out.push_str(summary);
+    }
+
+    let rem = total_eligible.saturating_sub(shown);
+    if rem > 0 {
+        if skipped_consts > 0 && skipped_consts == rem {
+            out.push_str(&format!("- *(+{rem} more constants)*\n"));
+        } else {
+            out.push_str(&format!("- *(+{rem} more symbols)*\n"));
+        }
     }
 
     out.push('\n');

@@ -178,7 +178,8 @@ pub fn verify_and_prune_cluster_card(
     }
 }
 
-/// Deterministic fallback `ClusterCard` built directly from verified `FileUast` data.
+/// Rich Level-2 deterministic fallback `ClusterCard` built directly from verified `FileUast` data
+/// (Fix 3c: member file paths, module docstrings, top-5 exported symbols — never a bare stub).
 pub fn synthesize_deterministic_cluster_card(
     cluster: &SubsystemCluster,
     files: &[FileUast],
@@ -187,13 +188,24 @@ pub fn synthesize_deterministic_cluster_card(
     let mut annotations = Vec::new();
     let mut invariants = Vec::new();
     let mut mechanisms = Vec::new();
+    let mut top_exports: Vec<String> = Vec::new();
+    let mut doc_sentences: Vec<String> = Vec::new();
 
     for f in files
         .iter()
         .filter(|f| member_set.contains(f.rel_path.as_str()))
     {
         if !f.module_docstring.is_empty() {
-            mechanisms.push(format!("{}: {}", f.rel_path, f.module_docstring));
+            let first_sent = f
+                .module_docstring
+                .split(". ")
+                .next()
+                .unwrap_or(&f.module_docstring)
+                .trim();
+            if !first_sent.is_empty() {
+                doc_sentences.push(format!("`{}`: {first_sent}", f.rel_path));
+                mechanisms.push(format!("{}: {first_sent}", f.rel_path));
+            }
         }
         for inv in f.invariants.iter().take(4) {
             invariants.push(ContractRule {
@@ -202,7 +214,19 @@ pub fn synthesize_deterministic_cluster_card(
                 anchor_symbol: f.rel_path.clone(),
             });
         }
-        for s in f.symbols.iter().filter(|s| s.is_exported).take(8) {
+        for s in f
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.is_exported
+                    && !s.name.starts_with("impl:")
+                    && !s.decorators_or_attrs.iter().any(|d| d.contains("test"))
+            })
+            .take(5)
+        {
+            if top_exports.len() < 5 {
+                top_exports.push(format!("`{}`", s.qualname));
+            }
             annotations.push(SymbolAnnotation {
                 symbol_id: s.symbol_id.clone(),
                 one_line_role: if s.docstring.is_empty() {
@@ -214,14 +238,36 @@ pub fn synthesize_deterministic_cluster_card(
         }
     }
 
+    let purpose = if !doc_sentences.is_empty() {
+        let joined_docs = doc_sentences
+            .iter()
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        if top_exports.is_empty() {
+            joined_docs
+        } else {
+            format!("{joined_docs}. Key exports: {}.", top_exports.join(", "))
+        }
+    } else if !top_exports.is_empty() {
+        format!(
+            "Implements {} across `{}`.",
+            top_exports.join(", "),
+            cluster.files.join("`, `")
+        )
+    } else {
+        format!(
+            "Structural module group in `{}` ({}).",
+            cluster.dominant_dir,
+            cluster.files.join(", ")
+        )
+    };
+
     ClusterCard {
         cluster_id: cluster.cluster_id.clone(),
-        title: format!("Subsystem {}", cluster.dominant_dir),
-        purpose: format!(
-            "Deterministic structural summary covering {} file(s) in `{}`.",
-            cluster.files.len(),
-            cluster.dominant_dir
-        ),
+        title: format!("Subsystem `{}`", cluster.dominant_dir),
+        purpose,
         core_mechanisms: mechanisms,
         public_contracts_and_invariants: invariants,
         state_and_side_effects: vec![],
@@ -253,6 +299,7 @@ mod tests {
             files: vec!["src/auth.rs".into()],
             approx_tokens: 20,
             parent_subsystem: "src".into(),
+            centrality_score: 0.8,
         };
 
         let hallucinated_card = ClusterCard {

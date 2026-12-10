@@ -29,9 +29,11 @@ impl BoundaryLinker for FfiLinker {
             }
         }
 
-        // 1. Collect exported FFI symbols -> virtual `ffi::<mod>::<sym>` endpoints
-        let mut ffi_exports: HashMap<String, (String, String)> = HashMap::new();
+        // 1. Collect exported FFI symbols -> virtual `ffi::<mod>::<sym>` endpoints.
+        // Deduplicate by symbol name, preferring the defining submodule over `lib.rs` re-exports (Fix 5a).
+        let mut ffi_exports: HashMap<String, (String, String, bool)> = HashMap::new();
         for f in files {
+            let is_lib_rs = f.rel_path.ends_with("/lib.rs") || f.rel_path == "lib.rs";
             for s in &f.symbols {
                 let is_ffi = s.decorators_or_attrs.iter().any(|d| {
                     d.contains("pyfunction")
@@ -44,23 +46,32 @@ impl BoundaryLinker for FfiLinker {
                 });
                 if is_ffi {
                     let ep = format!("ffi::{native_mod_name}::{}", s.name);
-                    ctx.add_node(
-                        ep.clone(),
-                        HinNodeKind::BoundaryEndpoint,
-                        String::new(),
-                        ep.clone(),
-                    );
-                    ctx.add_edge(ep.clone(), s.symbol_id.clone(), HinEdgeKind::FfiBridge, 1.0);
-                    ffi_exports.insert(s.name.clone(), (ep, s.symbol_id.clone()));
+                    let should_replace = match ffi_exports.get(&s.name) {
+                        None => true,
+                        Some((_, _, prev_is_lib)) => *prev_is_lib && !is_lib_rs,
+                    };
+                    if should_replace {
+                        ffi_exports.insert(s.name.clone(), (ep, s.symbol_id.clone(), is_lib_rs));
+                    }
                 }
             }
+        }
+
+        for (ep, sym_id, _) in ffi_exports.values() {
+            ctx.add_node(
+                ep.clone(),
+                HinNodeKind::BoundaryEndpoint,
+                String::new(),
+                ep.clone(),
+            );
+            ctx.add_edge(ep.clone(), sym_id.clone(), HinEdgeKind::FfiBridge, 1.0);
         }
 
         if ffi_exports.is_empty() {
             return;
         }
 
-        // 2. Match Python / JS / TS callers invoking FFI symbols
+        // 2. Match Python / JS / TS callers invoking FFI symbols (strictly directed caller -> ffi -> native)
         for f in files {
             if !matches!(
                 f.language,
@@ -73,7 +84,7 @@ impl BoundaryLinker for FfiLinker {
             }
             for r in &f.references {
                 let leaf = r.target_expr.rsplit('.').next().unwrap_or(&r.target_expr);
-                if let Some((ep, rust_sym)) = ffi_exports.get(leaf) {
+                if let Some((ep, rust_sym, _)) = ffi_exports.get(leaf) {
                     let caller = if r.from_symbol_id.ends_with("::<module>") {
                         format!("file::{}", f.rel_path)
                     } else {

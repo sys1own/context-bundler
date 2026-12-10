@@ -48,6 +48,7 @@ pub fn resolve_code_hin(files: &[FileUast]) -> HinBuildContext {
 
     // Index files, directories, module paths, and symbols
     let mut file_set: HashSet<&str> = HashSet::new();
+    let mut file_lang: HashMap<&str, LanguageId> = HashMap::new();
     let mut stem_to_files: HashMap<String, Vec<String>> = HashMap::new();
     let mut sym_by_name: HashMap<String, Vec<String>> = HashMap::new();
     let mut sym_by_file_and_name: HashMap<(String, String), String> = HashMap::new();
@@ -57,6 +58,7 @@ pub fn resolve_code_hin(files: &[FileUast]) -> HinBuildContext {
 
     for f in files {
         file_set.insert(f.rel_path.as_str());
+        file_lang.insert(f.rel_path.as_str(), f.language);
         ctx.add_node(
             format!("file::{}", f.rel_path),
             HinNodeKind::FileModule,
@@ -106,6 +108,55 @@ pub fn resolve_code_hin(files: &[FileUast]) -> HinBuildContext {
             sym_by_qualname
                 .entry((f.rel_path.clone(), s.qualname.clone()))
                 .or_insert_with(|| s.symbol_id.clone());
+        }
+    }
+
+    // Index Rust workspace Cargo.toml `[package] name` / `[lib] name` -> `<crate_dir>/src/lib.rs`
+    // and `<crate_ident>::<submod>` -> `<crate_dir>/src/<submod>.rs` (Fix 4c)
+    for f in files {
+        if f.rel_path.to_ascii_lowercase().ends_with("cargo.toml") {
+            let crate_dir = f.rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+            let lib_path = if crate_dir.is_empty() {
+                "src/lib.rs".to_owned()
+            } else {
+                format!("{crate_dir}/src/lib.rs")
+            };
+            let src_prefix = if crate_dir.is_empty() {
+                "src/".to_owned()
+            } else {
+                format!("{crate_dir}/src/")
+            };
+            let mut crate_idents = Vec::new();
+            for s in &f.symbols {
+                if let Some(pkg) = s.name.strip_prefix("crate:") {
+                    crate_idents.push(pkg.replace('-', "_"));
+                } else if let Some(lib) = s.name.strip_prefix("lib:") {
+                    crate_idents.push(lib.replace('-', "_"));
+                }
+            }
+            for ident in crate_idents {
+                if file_set.contains(lib_path.as_str()) {
+                    stem_to_files
+                        .entry(ident.clone())
+                        .or_default()
+                        .push(lib_path.clone());
+                }
+                // Also map `<crate_ident>::<submod>` to any `.rs` file under `<crate_dir>/src/`
+                for rf in files {
+                    if rf.language == LanguageId::Rust && rf.rel_path.starts_with(&src_prefix) {
+                        let sub = rf.rel_path[src_prefix.len()..]
+                            .trim_end_matches(".rs")
+                            .trim_end_matches("/mod");
+                        if sub != "lib" && sub != "main" && !sub.is_empty() {
+                            let full_mod = format!("{}::{}", ident, sub.replace('/', "::"));
+                            stem_to_files
+                                .entry(full_mod)
+                                .or_default()
+                                .push(rf.rel_path.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -343,14 +394,27 @@ pub fn resolve_code_hin(files: &[FileUast]) -> HinBuildContext {
                 }
             }
 
-            // Stage 4: Bounded Fan-Out Fallback Disambiguation (cap <= 3)
+            // Stage 4: Bounded Fan-Out Fallback Disambiguation (cap <= 3, strictly same language family!)
+            // Prevents cross-language false call cycles (e.g. Rust -> Python); cross-language edges
+            // are handled exclusively by directed BoundaryLinkers (Fix 4a).
             if let Some(cands) = sym_by_name.get(callee_leaf) {
-                if cands.len() == 1 {
-                    ctx.add_edge(src_id, cands[0].clone(), edge_kind, 0.55);
+                let same_lang_cands: Vec<&String> = cands
+                    .iter()
+                    .filter(|c| {
+                        let c_file = c.split_once("::").map_or("", |(fp, _)| fp);
+                        let c_lang = file_lang
+                            .get(c_file)
+                            .copied()
+                            .unwrap_or(LanguageId::UnknownText);
+                        same_language_family(f.language, c_lang)
+                    })
+                    .collect();
+                if same_lang_cands.len() == 1 {
+                    ctx.add_edge(src_id, same_lang_cands[0].clone(), edge_kind, 0.55);
                 } else {
                     // Narrow to imported files neighborhood
-                    let local_cands: Vec<&String> = cands
-                        .iter()
+                    let local_cands: Vec<&String> = same_lang_cands
+                        .into_iter()
                         .filter(|c| {
                             let c_file = c.split_once("::").map_or("", |(fp, _)| fp);
                             imported_files.iter().any(|imp_f| imp_f == c_file)
@@ -388,6 +452,22 @@ pub fn resolve_code_hin(files: &[FileUast]) -> HinBuildContext {
     }
 
     ctx
+}
+
+fn same_language_family(a: LanguageId, b: LanguageId) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (
+            LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript,
+            LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript
+        ) | (
+            LanguageId::C | LanguageId::Cpp,
+            LanguageId::C | LanguageId::Cpp
+        )
+    )
 }
 
 fn module_lookup_keys(rel_path: &str, lang: LanguageId) -> Vec<String> {

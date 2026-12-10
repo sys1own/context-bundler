@@ -9,9 +9,18 @@ use crate::crypto::{domain_blake3_hex, DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE};
 use crate::firewall::entropy::scrub_text_tier1;
 use crate::firewall::host_path::sanitize_host_paths;
 use crate::uast::{
-    normalize_single_line, FileUast, LanguageId, ParseDiagnostics, ParseStatus, RawReference,
-    RefKind, Span, SymbolDecl, SymbolKind, Visibility,
+    classify_file_role, normalize_single_line, FileUast, LanguageId, ParseDiagnostics, ParseStatus,
+    RawReference, RefKind, Span, SymbolDecl, SymbolKind, Visibility,
 };
+
+static HTML_SCRIPT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<script[^>]*>([\s\S]*?)</script>").unwrap());
+static HTML_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:fetch|axios(?:\.[a-z]+)?)\s*\(\s*[`'"]([^`'"]+)[`'"]"#).unwrap()
+});
+static HTML_SSE_WS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bnew\s+(?:EventSource|WebSocket)\s*\(\s*[`'"]([^`'"]+)[`'"]"#).unwrap()
+});
 
 static SQL_CREATE_TABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."`]+)"#).unwrap()
@@ -136,12 +145,16 @@ pub fn extract_manifest(
                 &mut redactions,
             );
         }
+        LanguageId::Html => {
+            extract_html_script_refs(rel_path, content, &mut references);
+        }
         _ => {}
     }
 
     FileUast {
         rel_path: rel_path.to_owned(),
         language,
+        role: classify_file_role(rel_path, language),
         parse_status,
         loc,
         byte_size,
@@ -199,6 +212,23 @@ fn extract_toml_manifest(
                 symbols.push(sym);
             }
         }
+        if val.get("workspace").is_some() || rel_path.eq_ignore_ascii_case("cargo.toml") {
+            let cmd = if val.get("workspace").is_some() {
+                "cargo test --workspace"
+            } else {
+                "cargo test"
+            };
+            let (sym, r) = make_manifest_symbol(
+                rel_path,
+                "cargo:test",
+                SymbolKind::CliCommand,
+                cmd,
+                1,
+                vec!["ci:run".to_owned()],
+            );
+            *redactions += r;
+            symbols.push(sym);
+        }
         if let Some(bins) = val.get("bin").and_then(|v| v.as_array()) {
             for bin in bins {
                 if let Some(name) = bin.get("name").and_then(|v| v.as_str()) {
@@ -240,7 +270,7 @@ fn extract_toml_manifest(
                             rel_path,
                             &format!("script:{cmd}"),
                             SymbolKind::CliCommand,
-                            &format!("cli {cmd} = \"{t}\""),
+                            &format!("{cmd} --help  # ({t})"),
                             1,
                             vec!["pyproject:script".to_owned()],
                         );
@@ -250,19 +280,39 @@ fn extract_toml_manifest(
                 }
             }
         }
-        if let Some(maturin) = val
-            .get("tool")
-            .and_then(|t| t.get("maturin"))
-            .and_then(|m| m.as_table())
-        {
-            if let Some(mod_name) = maturin.get("module-name").and_then(|v| v.as_str()) {
+        if let Some(tool) = val.get("tool").and_then(|t| t.as_table()) {
+            if let Some(maturin) = tool.get("maturin").and_then(|m| m.as_table()) {
+                if let Some(mod_name) = maturin.get("module-name").and_then(|v| v.as_str()) {
+                    let (sym, r) = make_manifest_symbol(
+                        rel_path,
+                        &format!("maturin:{mod_name}"),
+                        SymbolKind::ConfigKey,
+                        &format!("[tool.maturin] module-name = \"{mod_name}\""),
+                        1,
+                        vec!["maturin:module".to_owned()],
+                    );
+                    *redactions += r;
+                    symbols.push(sym);
+                }
                 let (sym, r) = make_manifest_symbol(
                     rel_path,
-                    &format!("maturin:{mod_name}"),
-                    SymbolKind::ConfigKey,
-                    &format!("[tool.maturin] module-name = \"{mod_name}\""),
+                    "maturin:develop",
+                    SymbolKind::CliCommand,
+                    "maturin develop --release",
                     1,
-                    vec!["maturin:module".to_owned()],
+                    vec!["ci:run".to_owned()],
+                );
+                *redactions += r;
+                symbols.push(sym);
+            }
+            if tool.contains_key("pytest") {
+                let (sym, r) = make_manifest_symbol(
+                    rel_path,
+                    "pytest:run",
+                    SymbolKind::CliCommand,
+                    "pytest",
+                    1,
+                    vec!["ci:run".to_owned()],
                 );
                 *redactions += r;
                 symbols.push(sym);
@@ -328,24 +378,58 @@ fn extract_yaml_manifest(
     redactions: &mut u32,
 ) {
     let lower = rel_path.to_ascii_lowercase();
-    // GitHub Actions workflows
+    // GitHub Actions workflows (extract test/build/lint commands from multi-line `run:` blocks)
     if lower.contains(".github/workflows/") {
         if let Some(jobs) = val.get("jobs").and_then(|j| j.as_object()) {
             for (job_name, job_val) in jobs {
                 if let Some(steps) = job_val.get("steps").and_then(|s| s.as_array()) {
                     for (idx, step) in steps.iter().enumerate() {
                         if let Some(run_cmd) = step.get("run").and_then(|r| r.as_str()) {
-                            let first_line = run_cmd.lines().next().unwrap_or(run_cmd).trim();
-                            let (sym, r) = make_manifest_symbol(
-                                rel_path,
-                                &format!("ci:{job_name}:step{}", idx + 1),
-                                SymbolKind::CliCommand,
-                                &format!("CI[{job_name}] {first_line}"),
-                                1,
-                                vec!["ci:run".to_owned()],
-                            );
-                            *redactions += r;
-                            symbols.push(sym);
+                            let mut picked = Vec::new();
+                            for raw_line in run_cmd.lines() {
+                                let l = raw_line.trim();
+                                if l.is_empty() || l.starts_with('#') {
+                                    continue;
+                                }
+                                let ll = l.to_ascii_lowercase();
+                                if ll.starts_with("pytest")
+                                    || ll.starts_with("python -m pytest")
+                                    || ll.starts_with("cargo ")
+                                    || ll.starts_with("maturin ")
+                                    || ll.starts_with("npm ")
+                                    || ll.starts_with("pnpm ")
+                                    || ll.starts_with("yarn ")
+                                    || ll.starts_with("go test")
+                                    || ll.starts_with("go build")
+                                    || ll.starts_with("ruff ")
+                                    || ll.starts_with("make ")
+                                    || ll.starts_with("cmake ")
+                                    || ll.starts_with("ctest")
+                                {
+                                    picked.push(l);
+                                }
+                            }
+                            if picked.is_empty() {
+                                if let Some(first) = run_cmd
+                                    .lines()
+                                    .map(str::trim)
+                                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                                {
+                                    picked.push(first);
+                                }
+                            }
+                            for (sub_i, cmd_line) in picked.into_iter().take(4).enumerate() {
+                                let (sym, r) = make_manifest_symbol(
+                                    rel_path,
+                                    &format!("ci:{job_name}:s{}_{}", idx + 1, sub_i + 1),
+                                    SymbolKind::CliCommand,
+                                    cmd_line,
+                                    1,
+                                    vec!["ci:run".to_owned()],
+                                );
+                                *redactions += r;
+                                symbols.push(sym);
+                            }
                         }
                     }
                 }
@@ -521,9 +605,52 @@ fn extract_dockerfile(
     }
 }
 
-/// Scanner for non-code text artifacts: `.proto`, `.graphql`, `Makefile`, `justfile`, `CMakeLists.txt`, `*.sh`.
+/// Scan inline `<script>` blocks in `.html`/`.htm` files for `fetch`, `axios`, `EventSource`, `WebSocket`.
+fn extract_html_script_refs(rel_path: &str, content: &str, references: &mut Vec<RawReference>) {
+    let mod_sym = format!("{rel_path}::<module>");
+    for cap in HTML_SCRIPT_RE.captures_iter(content) {
+        let Some(script_match) = cap.get(1) else {
+            continue;
+        };
+        let script = script_match.as_str();
+        let base_line = content[..script_match.start()].lines().count() as u32 + 1;
+        for m in HTML_FETCH_RE.captures_iter(script) {
+            if let Some(url_m) = m.get(1) {
+                let url = url_m.as_str().trim();
+                if url.contains('/') {
+                    references.push(RawReference {
+                        from_symbol_id: mod_sym.clone(),
+                        target_expr: "fetch".to_owned(),
+                        receiver_expr: "html:script".to_owned(),
+                        literal_arg0: url.to_owned(),
+                        kind: RefKind::HttpClientCall,
+                        line: base_line,
+                    });
+                }
+            }
+        }
+        for m in HTML_SSE_WS_RE.captures_iter(script) {
+            if let Some(url_m) = m.get(1) {
+                let url = url_m.as_str().trim();
+                if url.contains('/') {
+                    references.push(RawReference {
+                        from_symbol_id: mod_sym.clone(),
+                        target_expr: "EventSource".to_owned(),
+                        receiver_expr: "html:script".to_owned(),
+                        literal_arg0: url.to_owned(),
+                        kind: RefKind::SseClientOpen,
+                        line: base_line,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Scanner for non-code text artifacts: `.proto`, `.graphql`, `Makefile`, `justfile`, `CMakeLists.txt`, `Markdown`, `LaTeX`.
 pub fn extract_text_artifact(
     rel_path: &str,
+    language: LanguageId,
     byte_size: u64,
     loc: u32,
     approx_tokens: u32,
@@ -533,6 +660,28 @@ pub fn extract_text_artifact(
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     let mut symbols = Vec::new();
     let mut redactions = 0u32;
+    let mut module_docstring = String::new();
+
+    if language == LanguageId::Markdown {
+        // Extract title + first non-empty prose paragraph for README/doc summaries & acronym glossary
+        let mut snippet_lines = Vec::new();
+        for line in content.lines().take(40) {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("![") || t.starts_with("[![") {
+                continue;
+            }
+            snippet_lines.push(t);
+            if snippet_lines.len() >= 6 {
+                break;
+            }
+        }
+        if !snippet_lines.is_empty() {
+            let joined = snippet_lines.join(" ");
+            let (scrubbed, r) = scrub_text_tier1(&joined);
+            redactions += r;
+            module_docstring = normalize_single_line(&sanitize_host_paths(&scrubbed), 280);
+        }
+    }
 
     if lower.ends_with(".proto") {
         for (idx, line) in content.lines().enumerate() {
@@ -636,12 +785,13 @@ pub fn extract_text_artifact(
 
     FileUast {
         rel_path: rel_path.to_owned(),
-        language: LanguageId::UnknownText,
+        language,
+        role: classify_file_role(rel_path, language),
         parse_status: ParseStatus::Clean,
         loc,
         byte_size,
         approx_tokens,
-        module_docstring: String::new(),
+        module_docstring,
         exports_all: vec![],
         imports: vec![],
         symbols,

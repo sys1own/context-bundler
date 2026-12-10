@@ -78,16 +78,38 @@ pub struct DistillTelemetry {
     pub pruned_references: usize,
 }
 
+fn build_repo_glossary(snapshot: &RepoSnapshot) -> String {
+    let mut lines = Vec::new();
+    for f in &snapshot.files {
+        let lower = f.rel_path.to_ascii_lowercase();
+        if (lower == "readme.md" || lower == "readme.rst") && !f.module_docstring.is_empty() {
+            lines.push(format!("README: {}", f.module_docstring));
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Repository Identity & Domain Glossary:\n{}\n",
+            lines.join("\n")
+        )
+    }
+}
+
 fn build_shared_system_prefix(snapshot: &RepoSnapshot) -> String {
+    let glossary = build_repo_glossary(snapshot);
     format!(
         "You are a deterministic software architecture distillation compiler for repository `{}`.\n\
          Rules:\n\
          1. Emit strictly valid JSON matching the requested schema. No markdown prose outside JSON.\n\
          2. Every file path and symbol_id anchor MUST be copied verbatim from the provided Code-UAST.\n\
          3. Never invent file paths, function names, or HTTP routes not present in the input.\n\
-         4. Prioritize hard invariants, cross-boundary contracts, state mutations, and modification traps.\n\
+         4. Never invent or guess expansions for domain acronyms not explicitly defined in the repository glossary or source comments.\n\
+         5. Prioritize hard invariants, cross-boundary contracts, state mutations, and modification traps.\n\
+         {}\
          Repository Topology: {} files, {} Code-HIN edges, {} cross-boundary bridges, Kahn layers 0..={}.\n",
         snapshot.repo_name,
+        glossary,
         snapshot.files.len(),
         snapshot.hin.edge_count(),
         snapshot.hin.cross_boundary_edges().len(),
@@ -475,10 +497,10 @@ pub async fn distill_repository(
                     );
                     serde_json::to_value(&decoded.value).ok()
                 } else {
-                    None
+                    Some(synthesize_deterministic_spine(snapshot, &ordered_cards))
                 }
             }
-            Err(_) => None,
+            Err(_) => Some(synthesize_deterministic_spine(snapshot, &ordered_cards)),
         }
     } else {
         None
@@ -490,6 +512,7 @@ pub async fn distill_repository(
         .collect();
 
     let bundle = LlmSemanticBundle {
+        model_id,
         spine_json,
         cluster_cards: cluster_cards_json,
         grounding_fidelity_score: telemetry.avg_gfs_raw,
@@ -501,6 +524,45 @@ pub async fn distill_repository(
     };
 
     Ok((bundle, telemetry))
+}
+
+fn synthesize_deterministic_spine(
+    snapshot: &RepoSnapshot,
+    cards: &[ClusterCard],
+) -> serde_json::Value {
+    let top_titles: Vec<String> = cards.iter().take(6).map(|c| c.title.clone()).collect();
+    let invs: Vec<String> = snapshot
+        .files
+        .iter()
+        .flat_map(|f| {
+            f.invariants
+                .iter()
+                .map(move |i| format!("`{}`: {i}", f.rel_path))
+        })
+        .take(8)
+        .collect();
+    let bridges: Vec<String> = snapshot
+        .hin
+        .cross_boundary_edges()
+        .into_iter()
+        .take(8)
+        .map(|e| format!("{:?}: {} -> {}", e.kind, e.src, e.dst))
+        .collect();
+    serde_json::json!({
+        "repo_summary": format!(
+            "Repository `{}` spans {} files across {} production subsystems ({}) and Kahn layers 0..={}.",
+            snapshot.repo_name,
+            snapshot.files.len(),
+            cards.len(),
+            top_titles.join(", "),
+            snapshot.analytics.max_kahn_layer
+        ),
+        "architectural_layers": [format!("Kahn layers 0..={} ({} production subsystems)", snapshot.analytics.max_kahn_layer, cards.len())],
+        "critical_data_flows": top_titles,
+        "cross_boundary_contracts": bridges,
+        "system_wide_invariants": invs,
+        "top_modification_traps": snapshot.analytics.scc_cycles.iter().take(3).map(|c| format!("Cycle across {} file(s): {}", c.files.len(), c.files.iter().take(4).cloned().collect::<Vec<_>>().join(" <-> "))).collect::<Vec<_>>(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

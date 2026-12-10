@@ -271,12 +271,12 @@ The measurements below were captured using the compiled release binary (`target/
 
 ### Live LLM Mode (`--llm --provider deepseek --budget 24000`, `deepseek-chat`)
 
-| Target | Run Type | Clusters (Cache Hit / Distilled / Fallback) | `GFS_raw` | Emitted Anchor Purity | Tokens (In / Cached / Out) | Wall Time |
-|---|---|---|---:|---:|---|---:|
-| `context-bundler` | Cold build | 31 (`0 / 26 / 5`) | 0.826 | 1.000 (`9` pruned) | 29,677 / 0 / 50,406 | 48.2 s |
-| `context-bundler` | Warm re-run | 31 (`31 / 0 / 0` — 100% hit) | 0.826 | 1.000 (`0` pruned) | 2,727 / 2,560 / 1,500 | 6.4 s |
-| `shbt-recon` | Cold build | 75 (`0 / 47 / 28`) | 0.629 | 1.000 (`20` pruned) | 100,326 / 83,701 / 126,724 | 102.4 s |
-| `shbt-recon` | Body-only 1-file edit | 75 (`74 / 1 / 0` — 98.7% hit) | 0.629 | 1.000 (`0` pruned) | 3,666 / 2,304 / 3,302 | 12.7 s |
+| Target | Run Type | Production Clusters (`hit / distilled / fallback`) | `GFS_raw` | Emitted Anchor Purity | MCKP Files Included | Output Tokens | Wall Time |
+|---|---|---|---:|---:|---:|---:|---:|
+| `invar-agent` (441 files) | Cold build | 165 (`0 / 115 / 50`) | 0.696 | 1.000 (`55` pruned) | 116 | 23,958 / 24,000 | 215.3 s |
+| `shbt-warp` (144 files) | Cold build | 59 (`0 / 33 / 26`) | 0.555 | 1.000 (`4` pruned) | 85 | 23,912 / 24,000 | 89.4 s |
+| `context-bundler` (50 files) | Cold build | 31 (`0 / 26 / 5`) | 0.826 | 1.000 (`9` pruned) | 50 | 23,992 / 24,000 | 48.2 s |
+| `shbt-recon` (152 files) | Body-only 1-file edit | 75 (`74 / 1 / 0` -- 98.7% hit) | 0.629 | 1.000 (`0` pruned) | 113 | 23,967 / 24,000 | 12.7 s |
 
 ## Development, Testing, and License
 

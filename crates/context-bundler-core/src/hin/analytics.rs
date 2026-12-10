@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hin::linkers::tests_linker::is_test_file;
 use crate::hin::{CodeHinGraph, HinEdgeKind, HinNodeKind};
-use crate::uast::{FileUast, LanguageId};
+use crate::uast::{FileRole, FileUast, LanguageId};
 
 pub const EXACT_BRANDES_MAX_NODES: usize = 2500;
 const SPLITMIX64_SEED: u64 = 0x494E_5641_525F_4347; // "INVAR_CG"
@@ -25,6 +25,8 @@ pub struct SccCycle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileAnalytics {
     pub rel_path: String,
+    #[serde(default)]
+    pub role: FileRole,
     pub kahn_layer: usize,
     pub ppr_norm: f64,
     pub bc_norm: f64,
@@ -537,21 +539,34 @@ pub fn analyze_graph(
         }
     }
 
+    let file_role: HashMap<&str, FileRole> = files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f.role))
+        .collect();
+
     let mut file_scores = BTreeMap::new();
     let mut max_kahn_layer = 0usize;
     for i in 0..n {
+        let role = file_role
+            .get(proj.files[i].as_str())
+            .copied()
+            .unwrap_or(FileRole::Production);
         let raw_centrality = 0.55 * ppr[i] + 0.25 * bc[i] + 0.20 * reach[i];
-        // Downweight test files so production source modules outrank test harnesses
-        let centrality = if is_test_file(&proj.files[i]) {
-            raw_centrality * 0.25
-        } else {
-            raw_centrality
+        // Downweight test/docs/fixture files so production source modules lead rankings
+        let centrality = match role {
+            FileRole::Production => raw_centrality,
+            FileRole::ConfigManifest => raw_centrality * 0.50,
+            FileRole::Test => raw_centrality * 0.20,
+            FileRole::Docs | FileRole::Fixture => raw_centrality * 0.10,
         };
-        max_kahn_layer = max_kahn_layer.max(layers[i]);
+        if role == FileRole::Production {
+            max_kahn_layer = max_kahn_layer.max(layers[i]);
+        }
         file_scores.insert(
             proj.files[i].clone(),
             FileAnalytics {
                 rel_path: proj.files[i].clone(),
+                role,
                 kahn_layer: layers[i],
                 ppr_norm: ppr[i],
                 bc_norm: bc[i],

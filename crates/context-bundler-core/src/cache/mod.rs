@@ -18,7 +18,7 @@ use crate::crypto::{
 use crate::error::{ContextBundlerError, Result};
 use crate::uast::FileUast;
 
-pub const CACHE_SCHEMA_VERSION: &str = "context-bundler.cache.v1";
+pub const CACHE_SCHEMA_VERSION: &str = "context-bundler.cache.v2";
 
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("cache_meta");
 const FILE_UAST_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("file_uast_cache");
@@ -136,11 +136,24 @@ impl CacheStore {
 
         match Database::create(&path) {
             Ok(db) => {
-                // Initialize tables and schema metadata
+                // Check if existing schema_version mismatches; if so, clear stale tables cleanly
+                let needs_reset = db
+                    .begin_read()
+                    .ok()
+                    .and_then(|r| r.open_table(META_TABLE).ok())
+                    .and_then(|t| t.get("schema_version").ok().flatten())
+                    .is_some_and(|v| v.value() != CACHE_SCHEMA_VERSION);
+
                 let write_txn = db
                     .begin_write()
                     .map_err(|e| ContextBundlerError::Cache(format!("redb begin_write: {e}")))?;
                 {
+                    if needs_reset {
+                        let _ = write_txn.delete_table(FILE_UAST_TABLE);
+                        let _ = write_txn.delete_table(CLUSTER_CARD_TABLE);
+                        let _ = write_txn.delete_table(SPINE_TABLE);
+                        let _ = write_txn.delete_table(MANIFEST_TABLE);
+                    }
                     let mut meta = write_txn
                         .open_table(META_TABLE)
                         .map_err(|e| ContextBundlerError::Cache(e.to_string()))?;
