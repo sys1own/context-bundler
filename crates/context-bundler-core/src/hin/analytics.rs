@@ -540,7 +540,13 @@ pub fn analyze_graph(
     let mut file_scores = BTreeMap::new();
     let mut max_kahn_layer = 0usize;
     for i in 0..n {
-        let centrality = 0.55 * ppr[i] + 0.25 * bc[i] + 0.20 * reach[i];
+        let raw_centrality = 0.55 * ppr[i] + 0.25 * bc[i] + 0.20 * reach[i];
+        // Downweight test files so production source modules outrank test harnesses
+        let centrality = if is_test_file(&proj.files[i]) {
+            raw_centrality * 0.25
+        } else {
+            raw_centrality
+        };
         max_kahn_layer = max_kahn_layer.max(layers[i]);
         file_scores.insert(
             proj.files[i].clone(),

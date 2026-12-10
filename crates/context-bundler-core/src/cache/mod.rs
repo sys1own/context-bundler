@@ -196,6 +196,47 @@ impl CacheStore {
         })
     }
 
+    /// Persist multiple freshly parsed `FileUast` entries in a single atomic `redb` write
+    /// transaction (avoids N separate fsyncs on cold builds).
+    pub fn put_file_uast_batch(&mut self, entries: &[(String, CachedFileUast)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::with_capacity(entries.len());
+        for (rel_path, entry) in entries {
+            let json_bytes = serde_json::to_vec(entry)?;
+            let compressed = zstd::encode_all(json_bytes.as_slice(), 3)
+                .map_err(|e| ContextBundlerError::Cache(format!("zstd compress: {e}")))?;
+            encoded.push((rel_path.as_str(), compressed));
+        }
+        match &mut self.backend {
+            CacheBackend::Redb(db) => {
+                let write_txn = db
+                    .begin_write()
+                    .map_err(|e| ContextBundlerError::Cache(e.to_string()))?;
+                {
+                    let mut table = write_txn
+                        .open_table(FILE_UAST_TABLE)
+                        .map_err(|e| ContextBundlerError::Cache(e.to_string()))?;
+                    for (rel_path, compressed) in &encoded {
+                        table
+                            .insert(*rel_path, compressed.as_slice())
+                            .map_err(|e| ContextBundlerError::Cache(e.to_string()))?;
+                    }
+                }
+                write_txn
+                    .commit()
+                    .map_err(|e| ContextBundlerError::Cache(e.to_string()))?;
+            }
+            CacheBackend::InMemory { files, .. } => {
+                for (rel_path, compressed) in encoded {
+                    files.insert(rel_path.to_owned(), compressed);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_cluster_card(&self, cache_key: &str) -> Option<CachedClusterCard> {
         self.get_compressed(CLUSTER_CARD_TABLE, cache_key, |m| {
             m.cards.get(cache_key).cloned()

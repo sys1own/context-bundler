@@ -133,18 +133,20 @@ pub fn analyze_repository(opts: &BundleOptions) -> Result<(RepoSnapshot, CacheSt
         })
         .collect();
 
+    let mut batch_to_cache = Vec::with_capacity(freshly_parsed.len());
     for (idx, mtime, uast) in freshly_parsed {
         let af = &admitted[idx];
-        let _ = cache.put_file_uast(
-            &af.rel_path,
-            &CachedFileUast {
+        batch_to_cache.push((
+            af.rel_path.clone(),
+            CachedFileUast {
                 mtime_ns: mtime,
                 byte_size: af.byte_size,
                 uast: uast.clone(),
             },
-        );
+        ));
         cached_uasts[idx] = Some(uast);
     }
+    let _ = cache.put_file_uast_batch(&batch_to_cache);
 
     let mut files: Vec<FileUast> = cached_uasts.into_iter().flatten().collect();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));

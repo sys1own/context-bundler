@@ -9,6 +9,7 @@ homepage.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+readme = "../../README.md"
 description = "Core library for context-bundler: polyglot Tree-sitter Code-UAST, Zero-LSP Code-HIN graph analytics, RFC 8785 JCS/BLAKE3 Merkle caching, MCKP token-budget packing, and multi-provider LLM distillation."
 
 [dependencies]

@@ -268,12 +268,28 @@ fn build_locked_spine_md(
         out.push_str("## Dependency Cycle Diagnostics (Tarjan SCC)\n");
         for (i, cyc) in analytics.scc_cycles.iter().take(5).enumerate() {
             let tag = if cyc.is_giant { " [GIANT_SCC]" } else { "" };
-            out.push_str(&format!(
-                "- **Cycle #{}{}:** `{}`\n",
-                i + 1,
-                tag,
-                cyc.files.join("` <-> `")
-            ));
+            let cap = if tight_spine { 5 } else { 10 };
+            if cyc.files.len() > cap {
+                let shown = cyc.files[..cap].join("` <-> `");
+                let rem = cyc.files.len() - cap;
+                out.push_str(&format!(
+                    "- **Cycle #{}{} ({} files):** `{}` *(+{rem} more)*\n",
+                    i + 1,
+                    tag,
+                    cyc.files.len(),
+                    shown
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- **Cycle #{}{}:** `{}`\n",
+                    i + 1,
+                    tag,
+                    cyc.files.join("` <-> `")
+                ));
+            }
+            for (src, dst) in cyc.feedback_arc_targets.iter().take(3) {
+                out.push_str(&format!("  - Feedback-arc target: `{src}` -> `{dst}`\n"));
+            }
         }
         out.push('\n');
     }
