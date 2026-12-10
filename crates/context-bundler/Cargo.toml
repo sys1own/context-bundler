@@ -1,0 +1,30 @@
+[package]
+name = "context-bundler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Universal pure-Rust CLI and stdio MCP server for deterministic and LLM-enriched codebase context compaction."
+
+[[bin]]
+name = "context-bundler"
+path = "src/main.rs"
+
+[dependencies]
+context-bundler-core = { version = "0.1.0", path = "../context-bundler-core" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+directories.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

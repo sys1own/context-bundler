@@ -1,0 +1,12 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/LARGEADDRESSAWARE"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/LARGEADDRESSAWARE"]
+
+[env]
+# Prevent MSVC fatal error C1128 on large generated tree-sitter C parser tables
+CFLAGS_x86_64_pc_windows_msvc = "/bigobj"
+CFLAGS_aarch64_pc_windows_msvc = "/bigobj"
+CXXFLAGS_x86_64_pc_windows_msvc = "/bigobj"
+CXXFLAGS_aarch64_pc_windows_msvc = "/bigobj"

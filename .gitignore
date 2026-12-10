@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+*.pdb
+.env
+.env.*
+!.env.example
+.context-bundler-cache/
+.tmp/
+*.redb
+*.redb.lock
+REPO_CONTEXT_MAP.md
+code_hin.json

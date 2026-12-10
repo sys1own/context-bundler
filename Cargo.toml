@@ -1,0 +1,102 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/context-bundler-core",
+    "crates/context-bundler",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85.0"
+license = "MIT"
+repository = "https://github.com/sys1own/context-bundler"
+homepage = "https://github.com/sys1own/context-bundler"
+authors = ["sys1own"]
+keywords = ["context", "llm", "mcp", "tree-sitter", "code-graph"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+# Core serialization & crypto
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_json_canonicalizer = "0.3"
+blake3 = "1.5"
+hex = "0.4"
+
+# Filesystem, firewall & concurrency
+ignore = "0.4"
+content_inspector = "0.2"
+regex = "1.11"
+rayon = "1.10"
+directories = "6.0"
+walkdir = "2.5"
+
+# Pure-Rust embedded cache & compression
+redb = "2.4"
+zstd = "0.13"
+
+# Manifests & tokenization
+toml = "0.8"
+serde_yaml_ng = "0.10"
+tiktoken-rs = "0.6"
+
+# Tree-sitter core & 7 default grammars
+tree-sitter = "0.25"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.23"
+
+# Async LLM engine
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+async-trait = "0.1"
+futures-util = "0.3"
+
+# CLI & logging
+clap = { version = "4.5", features = ["derive", "env"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+tempfile = "3.15"
+wiremock = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Shrink heavy generated C parser tables without slowing down Rust graph analytics
+[profile.release.package.tree-sitter-cpp]
+opt-level = "s"
+
+[profile.release.package.tree-sitter-typescript]
+opt-level = "s"
+
+[profile.release.package.tree-sitter-rust]
+opt-level = "s"
+
+[profile.release.package.tree-sitter-python]
+opt-level = "s"
+
+[profile.release.package.tree-sitter-javascript]
+opt-level = "s"
+
+[profile.release.package.tree-sitter-c]
+opt-level = "s"
+
+[profile.release.package.tree-sitter-go]
+opt-level = "s"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
