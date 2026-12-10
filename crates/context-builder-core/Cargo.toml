@@ -1,0 +1,51 @@
+[package]
+name = "context-builder-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["compiler", "llm", "ir", "cbir", "tree-sitter"]
+categories = ["development-tools"]
+readme = "../../README.md"
+description = "Core library for context-builder: cbir.v1 validation, deterministic 7-language scaffolding, Kahn-ordered body synthesis, 5-gate verification, sandboxed execution, bounded repair, and differential AST splicing."
+
+[dependencies]
+context-ir.workspace = true
+context-bundler-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+hex.workspace = true
+regex.workspace = true
+toml.workspace = true
+redb.workspace = true
+zstd.workspace = true
+tiktoken-rs.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-go.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+quick-xml.workspace = true
+walkdir.workspace = true
+clap.workspace = true
+directories.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

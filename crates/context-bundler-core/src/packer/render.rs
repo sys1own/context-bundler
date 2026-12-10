@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::firewall::host_path::{assert_no_host_path_leaks, sanitize_host_paths};
 use crate::firewall::FirewallReport;
+use crate::firewall::host_path::{assert_no_host_path_leaks, sanitize_host_paths};
 use crate::hin::analytics::GraphAnalytics;
 use crate::hin::leiden::SubsystemCluster;
 use crate::hin::{CodeHinGraph, HinEdge, HinEdgeKind};
-use crate::packer::{count_tokens, solve_mckp_expanding_core, FidelityLevel, PackResult};
+use crate::packer::{FidelityLevel, PackResult, count_tokens, solve_mckp_expanding_core};
 use crate::uast::{FileRole, FileUast, ParseStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

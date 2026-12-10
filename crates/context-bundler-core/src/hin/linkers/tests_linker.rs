@@ -1,8 +1,8 @@
 //! Universal Test-to-Source Coverage Linker & Executable CI/Test Command Extractor.
 
+use crate::hin::HinEdgeKind;
 use crate::hin::linkers::BoundaryLinker;
 use crate::hin::resolver::HinBuildContext;
-use crate::hin::HinEdgeKind;
 use crate::uast::{FileUast, SymbolKind};
 
 pub struct TestsAndCiLinker;

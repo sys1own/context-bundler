@@ -8,21 +8,21 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{
-    compute_repo_merkle_root, file_mtime_ns, now_unix_secs, CacheStore, CachedFileUast,
-    ContextManifest,
+    CacheStore, CachedFileUast, ContextManifest, compute_repo_merkle_root, file_mtime_ns,
+    now_unix_secs,
 };
-use crate::crypto::{commit_jcs_value, domain_blake3_hex, DOMAIN_ARTIFACT_MANIFEST};
+use crate::crypto::{DOMAIN_ARTIFACT_MANIFEST, commit_jcs_value, domain_blake3_hex};
 use crate::error::{ContextBundlerError, Result};
-use crate::firewall::{scan_repository, FirewallReport};
+use crate::firewall::{FirewallReport, scan_repository};
 use crate::git::git_diff_files;
-use crate::hin::analytics::{analyze_graph, GraphAnalytics};
-use crate::hin::leiden::{partition_leiden_cpm, SubsystemCluster};
-use crate::hin::{build_code_hin, CodeHinGraph};
+use crate::hin::analytics::{GraphAnalytics, analyze_graph};
+use crate::hin::leiden::{SubsystemCluster, partition_leiden_cpm};
+use crate::hin::{CodeHinGraph, build_code_hin};
 use crate::packer::render::{
-    extract_manifest_merkle, render_bundle, LlmSemanticBundle, OutputFormat, RenderInputMetadata,
-    RenderedBundle,
+    LlmSemanticBundle, OutputFormat, RenderInputMetadata, RenderedBundle, extract_manifest_merkle,
+    render_bundle,
 };
-use crate::uast::{parse_file_uast, FileUast};
+use crate::uast::{FileUast, parse_file_uast};
 
 #[derive(Debug, Clone)]
 pub struct BundleOptions {

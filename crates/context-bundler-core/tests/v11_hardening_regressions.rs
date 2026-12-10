@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
 use context_bundler_core::firewall::FirewallReport;
+use context_bundler_core::hin::HinEdgeKind;
 use context_bundler_core::hin::analytics::analyze_graph;
 use context_bundler_core::hin::build_code_hin;
 use context_bundler_core::hin::leiden::partition_leiden_cpm;
-use context_bundler_core::hin::HinEdgeKind;
-use context_bundler_core::llm::distill::{distill_repository, DistillOptions};
+use context_bundler_core::llm::distill::{DistillOptions, distill_repository};
 use context_bundler_core::llm::providers::{HttpLlmProvider, ProviderKind};
 use context_bundler_core::packer::render::{
-    render_bundle, LlmSemanticBundle, OutputFormat, RenderInputMetadata,
+    LlmSemanticBundle, OutputFormat, RenderInputMetadata, render_bundle,
 };
-use context_bundler_core::packer::{render_file_block, FidelityLevel};
-use context_bundler_core::pipeline::{analyze_repository, BundleOptions};
-use context_bundler_core::uast::{parse_file_uast, FileRole, LanguageId};
+use context_bundler_core::packer::{FidelityLevel, render_file_block};
+use context_bundler_core::pipeline::{BundleOptions, analyze_repository};
+use context_bundler_core::uast::{FileRole, LanguageId, parse_file_uast};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -115,12 +115,16 @@ fn fix1_mckp_budget_floor_and_no_starvation_on_400_file_repo() {
             "MCKP starved at budget={budget}: only {} files included",
             rendered.files_included
         );
-        assert!(rendered
-            .content
-            .contains("## MCKP-Packed Structural Module Map"));
-        assert!(rendered
-            .content
-            .contains("LLM-DISTILLED | MODEL: deepseek-chat"));
+        assert!(
+            rendered
+                .content
+                .contains("## MCKP-Packed Structural Module Map")
+        );
+        assert!(
+            rendered
+                .content
+                .contains("LLM-DISTILLED | MODEL: deepseek-chat")
+        );
     }
 }
 
@@ -185,10 +189,11 @@ fn fix2_cohesive_clustering_and_role_partitioning_excludes_tests_docs() {
     );
     // Zero test/doc files in Leiden clusters
     for c in &clusters {
-        assert!(!c
-            .files
-            .iter()
-            .any(|f| f.starts_with("tests/") || f.ends_with(".md") || f.ends_with(".tex")));
+        assert!(
+            !c.files
+                .iter()
+                .any(|f| f.starts_with("tests/") || f.ends_with(".md") || f.ends_with(".tex"))
+        );
     }
 
     // Kahn layers in rendered Markdown must NOT contain tests/ files
@@ -222,9 +227,11 @@ fn fix2_cohesive_clustering_and_role_partitioning_excludes_tests_docs() {
         .map_or(rendered.content.len(), |i| kahn_start + 1 + i);
     let kahn_block = &rendered.content[kahn_start..kahn_end];
     assert!(!kahn_block.contains("tests/test_ops.py"));
-    assert!(rendered
-        .content
-        .contains("## Test & Documentation Footprint"));
+    assert!(
+        rendered
+            .content
+            .contains("## Test & Documentation Footprint")
+    );
 }
 
 #[test]
@@ -380,10 +387,12 @@ mod tests {
 }
 "#;
     let rust_uast = parse_file_uast("src/flight.rs", rust_src.len() as u64, rust_src);
-    assert!(rust_uast
-        .symbols
-        .iter()
-        .any(|s| s.qualname == "FlightDynamicsEngine.propagate_step" && s.is_exported));
+    assert!(
+        rust_uast
+            .symbols
+            .iter()
+            .any(|s| s.qualname == "FlightDynamicsEngine.propagate_step" && s.is_exported)
+    );
 
     let block = render_file_block(&rust_uast, FidelityLevel::SignatureOnly);
     assert!(block.contains("FlightDynamicsEngine.propagate_step"));
@@ -476,18 +485,24 @@ async fn fix3_and_fix7_pass2_spine_provenance_rich_fallback_invariants_and_firew
     .unwrap();
 
     // Pass-2 ArchitecturalSpine + provenance header ALWAYS present
-    assert!(rendered
-        .content
-        .contains("> [LLM-DISTILLED | MODEL: mock-model | GFS_raw:"));
-    assert!(rendered
-        .content
-        .contains("## Architectural Spine (Pass-2 Synthesis)"));
+    assert!(
+        rendered
+            .content
+            .contains("> [LLM-DISTILLED | MODEL: mock-model | GFS_raw:")
+    );
+    assert!(
+        rendered
+            .content
+            .contains("## Architectural Spine (Pass-2 Synthesis)")
+    );
     // Rich deterministic fallback card lists member file paths + symbols (never bare stub!)
     assert!(rendered.content.contains("**Files:** `src/engine.rs`"));
     assert!(rendered.content.contains("verify_gate"));
-    assert!(!rendered
-        .content
-        .contains("Deterministic structural summary covering"));
+    assert!(
+        !rendered
+            .content
+            .contains("Deterministic structural summary covering")
+    );
     // Extracted Hard Invariants + Firewall & Parse Diagnostics present
     assert!(rendered.content.contains("## Extracted Hard Invariants"));
     assert!(rendered.content.contains("Never bypass gate validation"));

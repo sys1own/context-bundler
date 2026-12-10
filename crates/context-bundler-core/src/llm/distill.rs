@@ -13,24 +13,24 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::cache::{
-    compute_cluster_distill_key, compute_spine_synthesis_key, now_unix_secs, CacheStore,
-    CachedClusterCard, CachedSpine,
+    CacheStore, CachedClusterCard, CachedSpine, compute_cluster_distill_key,
+    compute_spine_synthesis_key, now_unix_secs,
 };
-use crate::crypto::{commit_jcs_value, domain_blake3_hex, DOMAIN_CLUSTER_DISTILL_KEY};
+use crate::crypto::{DOMAIN_CLUSTER_DISTILL_KEY, commit_jcs_value, domain_blake3_hex};
 use crate::error::{ContextBundlerError, Result};
 use crate::hin::leiden::SubsystemCluster;
 use crate::llm::grounding::{
-    synthesize_deterministic_cluster_card, verify_and_prune_cluster_card, GroundingRegistry,
-    GFS_STRICT_FAILURE_THRESHOLD,
+    GFS_STRICT_FAILURE_THRESHOLD, GroundingRegistry, synthesize_deterministic_cluster_card,
+    verify_and_prune_cluster_card,
 };
 use crate::llm::json_ladder::decode_with_ladder;
 use crate::llm::providers::{LlmProvider, LlmRequest, ProviderCallError, ProviderKind};
 use crate::llm::schemas::{
-    architectural_spine_json_schema, cluster_card_json_schema, ArchitecturalSpine, ClusterCard,
-    ARCHITECTURAL_SPINE_SCHEMA_VER, CLUSTER_CARD_SCHEMA_VER, PROMPT_TEMPLATE_VER,
+    ARCHITECTURAL_SPINE_SCHEMA_VER, ArchitecturalSpine, CLUSTER_CARD_SCHEMA_VER, ClusterCard,
+    PROMPT_TEMPLATE_VER, architectural_spine_json_schema, cluster_card_json_schema,
 };
 use crate::packer::render::LlmSemanticBundle;
-use crate::packer::{count_tokens, render_file_block, FidelityLevel};
+use crate::packer::{FidelityLevel, count_tokens, render_file_block};
 use crate::pipeline::RepoSnapshot;
 
 #[derive(Debug, Clone)]
@@ -243,7 +243,7 @@ pub fn estimate_dry_run(
     }
 }
 
-async fn call_with_retry(
+pub async fn call_with_retry(
     provider: &Arc<dyn LlmProvider>,
     req: &LlmRequest,
     global_backoff: &Arc<Mutex<u64>>,

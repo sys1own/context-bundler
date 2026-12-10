@@ -6,6 +6,7 @@ pub const EXIT_STALE_MANIFEST: i32 = 2;
 pub const EXIT_FIREWALL_OR_CONFIG_REFUSAL: i32 = 3;
 pub const EXIT_DEGRADED_GROUNDING: i32 = 4;
 pub const EXIT_RUNTIME_OR_IO: i32 = 5;
+pub const EXIT_COST_CAP: i32 = 6;
 
 #[derive(Debug, Error)]
 pub enum ContextBundlerError {
@@ -36,6 +37,9 @@ pub enum ContextBundlerError {
     #[error("git error: {0}")]
     Git(String),
 
+    #[error("cost cap exceeded: {0}")]
+    CostCapExceeded(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -51,6 +55,7 @@ impl ContextBundlerError {
                 EXIT_FIREWALL_OR_CONFIG_REFUSAL
             }
             Self::DegradedGrounding(_) => EXIT_DEGRADED_GROUNDING,
+            Self::CostCapExceeded(_) => EXIT_COST_CAP,
             Self::Crypto(_)
             | Self::Cache(_)
             | Self::Llm(_)
@@ -62,3 +67,9 @@ impl ContextBundlerError {
 }
 
 pub type Result<T> = std::result::Result<T, ContextBundlerError>;
+
+impl From<context_ir::CryptoError> for ContextBundlerError {
+    fn from(e: context_ir::CryptoError) -> Self {
+        ContextBundlerError::Crypto(e.0)
+    }
+}

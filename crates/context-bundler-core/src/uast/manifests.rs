@@ -5,12 +5,12 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::crypto::{domain_blake3_hex, DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE};
+use crate::crypto::{DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE, domain_blake3_hex};
 use crate::firewall::entropy::scrub_text_tier1;
 use crate::firewall::host_path::sanitize_host_paths;
 use crate::uast::{
-    classify_file_role, normalize_single_line, FileUast, LanguageId, ParseDiagnostics, ParseStatus,
-    RawReference, RefKind, Span, SymbolDecl, SymbolKind, Visibility,
+    FileUast, LanguageId, ParseDiagnostics, ParseStatus, RawReference, RefKind, Span, SymbolDecl,
+    SymbolKind, Visibility, classify_file_role, normalize_single_line,
 };
 
 static HTML_SCRIPT_RE: LazyLock<Regex> =

@@ -1,0 +1,42 @@
+[package]
+name = "context-builder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["compiler", "llm", "ir", "cbir", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "../../README.md"
+description = "Bottom-up Kahn-topological polyglot compiler and closed-loop verifier for cbir.v1: compile, apply, verify, diff, and a stdio MCP IR-development server."
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.{ archive-format }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[[bin]]
+name = "context-builder"
+path = "src/main.rs"
+
+[dependencies]
+context-ir.workspace = true
+context-bundler-core.workspace = true
+context-builder-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+directories.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

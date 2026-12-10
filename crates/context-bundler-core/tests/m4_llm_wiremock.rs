@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use context_bundler_core::cache::CacheStore;
 use context_bundler_core::error::EXIT_DEGRADED_GROUNDING;
-use context_bundler_core::llm::distill::{distill_repository, estimate_dry_run, DistillOptions};
+use context_bundler_core::llm::distill::{DistillOptions, distill_repository, estimate_dry_run};
 use context_bundler_core::llm::providers::{HttpLlmProvider, ProviderKind};
-use context_bundler_core::pipeline::{analyze_repository, BundleOptions};
+use context_bundler_core::pipeline::{BundleOptions, analyze_repository};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

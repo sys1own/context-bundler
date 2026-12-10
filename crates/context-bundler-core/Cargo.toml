@@ -15,6 +15,7 @@ description = "Core library for context-bundler: polyglot Tree-sitter Code-UAST,
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+context-ir.workspace = true
 serde_json_canonicalizer.workspace = true
 blake3.workspace = true
 hex.workspace = true

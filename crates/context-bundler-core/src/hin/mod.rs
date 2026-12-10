@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{commit_jcs_value, domain_blake3_hex, DOMAIN_HIN_GRAPH};
+use crate::crypto::{DOMAIN_HIN_GRAPH, commit_jcs_value, domain_blake3_hex};
 use crate::uast::FileUast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

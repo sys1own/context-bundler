@@ -9,11 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
 use redb::{Database, ReadableTableMetadata, TableDefinition};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::crypto::{
-    commit_jcs_value, domain_blake3_hex, DOMAIN_ARTIFACT_MANIFEST, DOMAIN_CLUSTER_DISTILL_KEY,
-    DOMAIN_SPINE_SYNTHESIS_KEY,
+    DOMAIN_ARTIFACT_MANIFEST, DOMAIN_CLUSTER_DISTILL_KEY, DOMAIN_SPINE_SYNTHESIS_KEY,
+    commit_jcs_value, domain_blake3_hex,
 };
 use crate::error::{ContextBundlerError, Result};
 use crate::uast::FileUast;

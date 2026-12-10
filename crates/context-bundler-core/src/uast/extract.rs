@@ -11,13 +11,13 @@ use std::collections::HashMap;
 
 use tree_sitter::{Language, Node, Parser};
 
-use crate::crypto::{commit_jcs_value, domain_blake3_hex, DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE};
+use crate::crypto::{DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE, commit_jcs_value, domain_blake3_hex};
 use crate::firewall::entropy::{scrub_string_literal, scrub_text_tier1};
 use crate::firewall::host_path::sanitize_host_paths;
 use crate::uast::{
-    classify_file_role, normalize_single_line, truncate_chars, FileUast, ImportSpec, LanguageId,
-    ParamSpec, ParseDiagnostics, ParseStatus, RawReference, RefKind, Span, SymbolDecl, SymbolKind,
-    Visibility,
+    FileUast, ImportSpec, LanguageId, ParamSpec, ParseDiagnostics, ParseStatus, RawReference,
+    RefKind, Span, SymbolDecl, SymbolKind, Visibility, classify_file_role, normalize_single_line,
+    truncate_chars,
 };
 
 fn ts_language(lang: LanguageId) -> Option<Language> {
@@ -1299,10 +1299,9 @@ fn classify_call_ref(target_expr: &str, node_kind: &str) -> RefKind {
 fn extract_first_string_arg(call_node: Node<'_>, src: &[u8]) -> String {
     let args = call_node.child_by_field_name("arguments").or_else(|| {
         let mut c = call_node.walk();
-        let found = call_node
+        call_node
             .children(&mut c)
-            .find(|n| n.kind() == "argument_list" || n.kind() == "arguments");
-        found
+            .find(|n| n.kind() == "argument_list" || n.kind() == "arguments")
     });
     let Some(args_node) = args else {
         return String::new();
@@ -1572,7 +1571,7 @@ fn first_paragraph(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::uast::{parse_file_uast, LanguageId, ParseStatus};
+    use crate::uast::{LanguageId, ParseStatus, parse_file_uast};
 
     #[test]
     fn recovers_without_panics_on_syntax_broken_python_rust_and_ts() {

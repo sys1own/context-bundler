@@ -2,8 +2,8 @@ use context_bundler_core::firewall::FirewallReport;
 use context_bundler_core::hin::analytics::analyze_graph;
 use context_bundler_core::hin::build_code_hin;
 use context_bundler_core::hin::leiden::partition_leiden_cpm;
-use context_bundler_core::packer::render::{render_bundle, OutputFormat, RenderInputMetadata};
-use context_bundler_core::packer::{count_tokens, render_file_block, FidelityLevel};
+use context_bundler_core::packer::render::{OutputFormat, RenderInputMetadata, render_bundle};
+use context_bundler_core::packer::{FidelityLevel, count_tokens, render_file_block};
 use context_bundler_core::uast::parse_file_uast;
 
 #[test]

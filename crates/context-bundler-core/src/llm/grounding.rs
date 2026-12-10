@@ -7,8 +7,8 @@
 
 use std::collections::HashSet;
 
-use crate::hin::leiden::SubsystemCluster;
 use crate::hin::CodeHinGraph;
+use crate::hin::leiden::SubsystemCluster;
 use crate::llm::schemas::{ClusterCard, ContractRule, KeyFlow, ModificationTrap, SymbolAnnotation};
 use crate::uast::FileUast;
 

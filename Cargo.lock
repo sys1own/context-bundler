@@ -275,11 +275,70 @@ dependencies = [
 ]
 
 [[package]]
+name = "context-builder"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "context-builder-core",
+ "context-bundler-core",
+ "context-ir",
+ "directories",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
+name = "context-builder-core"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "clap",
+ "context-bundler-core",
+ "context-ir",
+ "directories",
+ "futures-util",
+ "hex",
+ "quick-xml",
+ "redb",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tiktoken-rs",
+ "tokio",
+ "toml",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "walkdir",
+ "windows-sys 0.59.0",
+ "wiremock",
+ "zstd",
+]
+
+[[package]]
 name = "context-bundler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "context-bundler-core",
+ "context-ir",
  "directories",
  "serde",
  "serde_json",
@@ -292,11 +351,12 @@ dependencies = [
 
 [[package]]
 name = "context-bundler-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
  "content_inspector",
+ "context-ir",
  "directories",
  "futures-util",
  "hex",
@@ -325,6 +385,18 @@ dependencies = [
  "tree-sitter-typescript",
  "wiremock",
  "zstd",
+]
+
+[[package]]
+name = "context-ir"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -1099,6 +1171,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -2188,6 +2269,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

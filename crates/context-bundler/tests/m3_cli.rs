@@ -15,12 +15,14 @@ fn m3_budget_invariant_external_git_hygiene_and_freshness_exit_codes() {
     let out_dir = TempDir::new().unwrap();
 
     // Initialize a real git repo in temp dir
-    assert!(Command::new("git")
-        .current_dir(repo_dir.path())
-        .args(["init", "-q"])
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
     let _ = Command::new("git")
         .current_dir(repo_dir.path())
         .args(["config", "user.email", "test@example.com"])
@@ -37,18 +39,22 @@ fn m3_budget_invariant_external_git_hygiene_and_freshness_exit_codes() {
         );
         fs::write(repo_dir.path().join(format!("src/mod_{i:02}.rs")), content).unwrap();
     }
-    assert!(Command::new("git")
-        .current_dir(repo_dir.path())
-        .args(["add", "."])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .current_dir(repo_dir.path())
-        .args(["commit", "-q", "-m", "init"])
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir.path())
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir.path())
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     // 1. Verify output_tokens <= budget_tokens across 4k, 16k, 32k, 64k, 128k budgets
     for budget in [4_000usize, 16_000, 32_000, 64_000, 128_000] {

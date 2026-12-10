@@ -70,10 +70,11 @@ fn t8_cli_exit_codes_config_cache_and_concurrent_mcp_bundle() {
         .output()
         .unwrap();
     assert_eq!(ok.status.code(), Some(0));
-    assert!(dir
-        .path()
-        .join(".context-bundler-cache/cache.redb")
-        .is_file());
+    assert!(
+        dir.path()
+            .join(".context-bundler-cache/cache.redb")
+            .is_file()
+    );
 
     let stats = Command::new(bin_path())
         .args([

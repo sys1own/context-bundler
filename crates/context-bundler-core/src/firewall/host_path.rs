@@ -65,14 +65,39 @@ pub fn assert_no_host_path_leaks(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Replace every match but keep the single leading delimiter character that the pattern consumed for its
+/// look-behind (a quote, paren or space), so that sanitizing source code never changes its syntax.
+fn replace_keep_prefix(re: &Regex, text: &str, starts_path: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in re.find_iter(text) {
+        out.push_str(&text[last..m.start()]);
+        let s = m.as_str();
+        if !starts_path(s) {
+            let c = s.chars().next().map(char::len_utf8).unwrap_or(0);
+            out.push_str(&s[..c]);
+        }
+        out.push_str("<REDACTED_HOST_PATH>");
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Sanitize host paths in free-form strings (docstrings, comments, error messages) by replacing
-/// them with `<REDACTED_HOST_PATH>`.
+/// them with `<REDACTED_HOST_PATH>`. Surrounding delimiters are preserved byte-for-byte.
 pub fn sanitize_host_paths(text: &str) -> String {
-    let s = UNC_PATH_RE.replace_all(text, "<REDACTED_HOST_PATH>");
-    let s = WIN_DRIVE_PATH_RE.replace_all(&s, " <REDACTED_HOST_PATH>");
-    let s = UNIX_HOME_PATH_RE.replace_all(&s, " <REDACTED_HOST_PATH>");
-    let s = FILE_URI_RE.replace_all(&s, "<REDACTED_HOST_PATH>");
-    s.into_owned()
+    let s = FILE_URI_RE
+        .replace_all(text, "<REDACTED_HOST_PATH>")
+        .into_owned();
+    let s = UNC_PATH_RE
+        .replace_all(&s, "<REDACTED_HOST_PATH>")
+        .into_owned();
+    let s = replace_keep_prefix(&WIN_DRIVE_PATH_RE, &s, |m| {
+        let mut ch = m.chars();
+        matches!((ch.next(), ch.next()), (Some(a), Some(':')) if a.is_ascii_alphabetic())
+    });
+    replace_keep_prefix(&UNIX_HOME_PATH_RE, &s, |m| m.starts_with('/'))
 }
 
 /// Convert any repo-relative path to canonical POSIX `/` form.

@@ -9,11 +9,11 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use context_bundler_core::cache::CacheStore;
 use context_bundler_core::error::{EXIT_OK, EXIT_STALE_MANIFEST};
-use context_bundler_core::llm::distill::{distill_repository, estimate_dry_run, DistillOptions};
-use context_bundler_core::llm::providers::{resolve_api_key, HttpLlmProvider, ProviderKind};
+use context_bundler_core::llm::distill::{DistillOptions, distill_repository, estimate_dry_run};
+use context_bundler_core::llm::providers::{HttpLlmProvider, ProviderKind, resolve_api_key};
 use context_bundler_core::packer::render::OutputFormat;
 use context_bundler_core::pipeline::{
-    analyze_repository, bundle_from_snapshot, check_freshness, BundleOptions,
+    BundleOptions, analyze_repository, bundle_from_snapshot, check_freshness,
 };
 
 #[derive(Debug, Parser)]
@@ -75,6 +75,14 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Encode a repository into a sealed, compilable `cbir.v1` Intermediate Representation
+    #[command(name = "pack-ir")]
+    PackIr {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        args: PackIrArgs,
     },
     /// Run a zero-dependency newline-delimited JSON-RPC 2.0 stdio MCP server
     Mcp {
@@ -160,6 +168,22 @@ struct BundleArgs {
     /// Maximum concurrent LLM cluster requests (1..=16)
     #[arg(long, default_value_t = 6)]
     max_concurrency: usize,
+
+    /// Bundle profile: `standard` (context packing) or `compilable` (alias for `pack-ir`, a sealed cbir.v1 IR)
+    #[arg(long, value_enum, default_value_t = ProfileArg::Standard)]
+    profile: ProfileArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProfileArg {
+    Standard,
+    Compilable,
+}
+
+#[derive(Debug, Parser)]
+struct PackIrDefaults {
+    #[command(flatten)]
+    args: PackIrArgs,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -245,6 +269,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> context_bundler_core::error::Result<i32> {
     match cli.command {
         Some(Commands::Bundle { path, args }) => run_bundle(path, args).await,
+        Some(Commands::PackIr { path, args }) => run_pack_ir_cmd(path, args).await,
         Some(Commands::Check {
             path,
             manifest,
@@ -423,6 +448,21 @@ async fn run(cli: Cli) -> context_bundler_core::error::Result<i32> {
 }
 
 async fn run_bundle(path: PathBuf, args: BundleArgs) -> context_bundler_core::error::Result<i32> {
+    if args.profile == ProfileArg::Compilable {
+        // `bundle --profile compilable` is an alias for `pack-ir`
+        let mut p = PackIrDefaults::parse_from(["pack-ir"]).args;
+        if let Some(o) = &args.out {
+            p.out = o.clone();
+        }
+        p.no_llm = args.no_llm || !args.llm;
+        p.dry_run = args.dry_run;
+        p.encoder_provider = args.provider.clone();
+        p.encoder_model = args.model.clone();
+        p.base_url = args.base_url.clone();
+        p.cache_dir = args.cache_dir.clone();
+        p.max_concurrency = args.max_concurrency;
+        return run_pack_ir_cmd(path, p).await;
+    }
     let proj_cfg = config::load_project_config(&path)?;
     let user_cfg = config::load_user_config();
     let budget = if args.budget != 24_000 {
@@ -565,5 +605,198 @@ async fn run_bundle(path: PathBuf, args: BundleArgs) -> context_bundler_core::er
         );
     }
 
+    Ok(EXIT_OK)
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LayoutArg {
+    Auto,
+    Single,
+    Sharded,
+}
+
+#[derive(Debug, Clone, Args)]
+struct PackIrArgs {
+    /// Output file (single layout) or directory (sharded layout)
+    #[arg(long, default_value = "project.cbir.md")]
+    out: PathBuf,
+
+    /// IR layout: auto switches to a sharded directory above 80k tokens
+    #[arg(long, value_enum, default_value_t = LayoutArg::Auto)]
+    layout: LayoutArg,
+
+    /// Also write the `.cbir-base` baseline sidecar (exact bytes, redb + zstd) to this path
+    #[arg(long, value_name = "FILE")]
+    with_base: Option<PathBuf>,
+
+    /// Also write the locked `.cbir.oracle` test-oracle sidecar to this path
+    #[arg(long, value_name = "FILE")]
+    oracle_out: Option<PathBuf>,
+
+    /// Zero-LLM encoding: BLUs carry deterministic outlines instead of distilled logic
+    #[arg(long)]
+    no_llm: bool,
+
+    /// Encoder provider: gemini, openai, anthropic, deepseek, openrouter, groq, custom
+    #[arg(long)]
+    encoder_provider: Option<String>,
+
+    /// Encoder (Flash-tier) model identifier
+    #[arg(long)]
+    encoder_model: Option<String>,
+
+    /// Custom OpenAI-compatible base URL (localhost URLs bypass the API key requirement)
+    #[arg(long)]
+    base_url: Option<String>,
+
+    /// Name of the environment variable that holds the API key
+    #[arg(long)]
+    api_key_env: Option<String>,
+
+    /// Reconstruction spot-check of the most complex ~15 percent of distilled units
+    #[arg(long)]
+    verify_encode: bool,
+
+    /// Print unit counts, verbatim promotions, cache hits and projected tokens/USD; make no network calls
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Hard ceiling on projected + spent encoder cost in USD (exit 6 when it would be exceeded)
+    #[arg(long, default_value_t = 1.0)]
+    max_cost_usd: f64,
+
+    /// Maximum concurrent encoder requests (1..=16)
+    #[arg(long, default_value_t = 6)]
+    max_concurrency: usize,
+
+    /// Override external cache directory
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+async fn run_pack_ir_cmd(
+    path: PathBuf,
+    args: PackIrArgs,
+) -> context_bundler_core::error::Result<i32> {
+    use context_bundler_core::error::ContextBundlerError;
+    use context_bundler_core::pack_ir::PackIrOptions;
+    use context_bundler_core::pack_ir::distill::EncoderConfig;
+    use context_bundler_core::pack_ir::driver::{LayoutChoice, PackIrRun, run_pack_ir};
+
+    let proj_cfg = config::load_project_config(&path)?;
+    let user_cfg = config::load_user_config();
+    let prov_name = args
+        .encoder_provider
+        .clone()
+        .or_else(|| user_cfg.default_provider.clone())
+        .unwrap_or_else(|| "deepseek".to_owned());
+    let kind = ProviderKind::from_str_name(&prov_name)?;
+    let model_id = args
+        .encoder_model
+        .clone()
+        .or_else(|| user_cfg.default_model.clone())
+        .unwrap_or_else(|| kind.default_model().to_owned());
+    let mut encoder = EncoderConfig::for_provider(kind, args.max_cost_usd, args.max_concurrency);
+    encoder.verify_encode = args.verify_encode;
+
+    let provider = if args.no_llm || args.dry_run {
+        None
+    } else {
+        Some(context_bundler_core::llm::providers::build_provider(
+            &prov_name,
+            Some(model_id.clone()),
+            args.base_url.clone().or_else(|| user_cfg.base_url.clone()),
+            args.api_key_env.as_deref(),
+            None,
+            user_cfg.api_key.as_deref(),
+            120,
+        )?)
+    };
+    let out_abs = args.out.clone();
+    let run = PackIrRun {
+        opts: PackIrOptions {
+            target_path: path.clone(),
+            extra_ignores: proj_cfg.ignore.unwrap_or_default(),
+            cache_dir: args.cache_dir.clone(),
+            ..Default::default()
+        },
+        out: out_abs,
+        layout: match args.layout {
+            LayoutArg::Auto => LayoutChoice::Auto,
+            LayoutArg::Single => LayoutChoice::Single,
+            LayoutArg::Sharded => LayoutChoice::Sharded,
+        },
+        with_base: args.with_base.clone(),
+        oracle_out: args.oracle_out.clone(),
+        no_llm: args.no_llm,
+        dry_run: args.dry_run,
+        provider,
+        model_id: model_id.clone(),
+        encoder,
+        blu_cache_path: args.cache_dir.as_ref().map(|d| d.join("blu_cache.redb")),
+    };
+    let outcome = run_pack_ir(run).await.map_err(|e| match e {
+        ContextBundlerError::CostCapExceeded(m) => ContextBundlerError::CostCapExceeded(m),
+        other => other,
+    })?;
+    let s = &outcome.plan.stats;
+    eprintln!(
+        "pack-ir: {} modules, {} units ({} BLU, {} verbatim), {} oracle files, {} manifests, {} assets, {} secret slots",
+        s.modules,
+        s.units_total,
+        s.units_blu,
+        s.units_verbatim,
+        s.oracle_files,
+        s.manifests,
+        s.assets,
+        s.secret_slots
+    );
+    if !s.verbatim_by_reason.is_empty() {
+        let parts: Vec<String> = s
+            .verbatim_by_reason
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        eprintln!("verbatim promotions: {}", parts.join(", "));
+    }
+    if args.dry_run {
+        match &outcome.estimate {
+            Some(e) => eprintln!(
+                "dry-run: provider={prov_name} model={model_id} distill={} cache_hits={} projected_prompt_tokens={} projected_completion_tokens={} projected_cost_usd={:.4} (0 HTTP calls)",
+                e.to_distill, e.cache_hits, e.prompt_tokens, e.completion_tokens, e.cost_usd
+            ),
+            None => eprintln!("dry-run: --no-llm, 0 distillation jobs, 0 HTTP calls"),
+        }
+        return Ok(EXIT_OK);
+    }
+    if let Some(r) = &outcome.report {
+        eprintln!(
+            "encoder: llm_calls={} cache_hits={} distilled={} self_check_retries={} verbatim_fallbacks={} prompt_tokens={} cached_tokens={} completion_tokens={} cost_usd={:.4}",
+            r.llm_calls,
+            r.cache_hits,
+            r.distilled,
+            r.self_check_retries,
+            r.fallback_verbatim,
+            r.prompt_tokens,
+            r.cached_tokens,
+            r.completion_tokens,
+            r.cost_usd
+        );
+    }
+    let ratio = if outcome.ir_tokens > 0 {
+        outcome.raw_tokens as f64 / outcome.ir_tokens as f64
+    } else {
+        0.0
+    };
+    eprintln!(
+        "ir: {} tokens ({} layout) from {} raw tokens (compression {:.2}x)",
+        outcome.ir_tokens,
+        if outcome.sharded { "sharded" } else { "single" },
+        outcome.raw_tokens,
+        ratio
+    );
+    for w in &outcome.written {
+        eprintln!("wrote {}", w.display());
+    }
     Ok(EXIT_OK)
 }

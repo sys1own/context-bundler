@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ContextBundlerError, Result};
-use crate::llm::json_ladder::{is_whitespace_only, DecodingTier};
+use crate::llm::json_ladder::{DecodingTier, is_whitespace_only};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +45,7 @@ impl ProviderKind {
             Self::Gemini => "gemini-2.5-flash",
             Self::OpenAi => "gpt-4.1-mini",
             Self::Anthropic => "claude-3-5-haiku-latest",
-            Self::DeepSeek => "deepseek-chat",
+            Self::DeepSeek => "deepseek-flash",
             Self::OpenRouter => "google/gemini-2.5-flash",
             Self::Groq => "llama-3.3-70b-versatile",
             Self::Custom => "qwen2.5-coder:7b",
@@ -547,4 +547,36 @@ impl LlmProvider for HttpLlmProvider {
             _ => self.call_openai_compatible(req).await,
         }
     }
+}
+
+/// Build an HTTP provider from CLI-style settings. `api_key_env` names an environment variable that holds
+/// the key (never the key itself), which keeps secrets out of argv and shell history.
+pub fn build_provider(
+    provider_name: &str,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key_env: Option<&str>,
+    cli_api_key: Option<&str>,
+    config_api_key: Option<&str>,
+    timeout_secs: u64,
+) -> Result<std::sync::Arc<dyn LlmProvider>> {
+    let kind = ProviderKind::from_str_name(provider_name)?;
+    let resolved_base = base_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| kind.default_base_url().to_owned());
+    let env_key = api_key_env
+        .and_then(|n| std::env::var(n).ok())
+        .filter(|k| !k.trim().is_empty());
+    let key = match env_key.as_deref() {
+        Some(k) => k.trim().to_owned(),
+        None => resolve_api_key(kind, cli_api_key, config_api_key, &resolved_base)?,
+    };
+    Ok(std::sync::Arc::new(HttpLlmProvider::new(
+        kind,
+        model,
+        base_url,
+        key,
+        timeout_secs,
+    )?))
 }

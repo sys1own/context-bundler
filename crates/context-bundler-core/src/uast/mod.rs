@@ -6,7 +6,7 @@ pub mod manifests;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{commit_jcs_value, domain_blake3_hex, DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE};
+use crate::crypto::{DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE, commit_jcs_value, domain_blake3_hex};
 use crate::firewall::entropy::scrub_text_tier1;
 use crate::firewall::host_path::sanitize_host_paths;
 

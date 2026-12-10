@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use tiktoken_rs::{cl100k_base, CoreBPE};
+use tiktoken_rs::{CoreBPE, cl100k_base};
 
 use crate::hin::analytics::GraphAnalytics;
 use crate::uast::{FileRole, FileUast, SymbolDecl, SymbolKind};

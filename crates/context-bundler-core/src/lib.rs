@@ -7,6 +7,7 @@ pub mod firewall;
 pub mod git;
 pub mod hin;
 pub mod llm;
+pub mod pack_ir;
 pub mod packer;
 pub mod pipeline;
 pub mod uast;

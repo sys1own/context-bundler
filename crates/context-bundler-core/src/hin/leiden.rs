@@ -539,20 +539,35 @@ fn compute_dominant_dir(paths: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::hin::HinEdgeKind;
     use crate::hin::analytics::analyze_graph;
     use crate::hin::build_code_hin;
     use crate::hin::leiden::partition_leiden_cpm;
-    use crate::hin::HinEdgeKind;
     use crate::uast::parse_file_uast;
 
     #[test]
     fn ten_runs_produce_byte_identical_graph_centrality_and_clusters() {
         let fixtures = [
-            ("backend/server.py", "@app.get('/api/v1/items/{item_id}')\ndef get_item(item_id: str):\n    return fetch_core(item_id)\n"),
-            ("backend/core.py", "import os\ndef fetch_core(x: str):\n    k = os.getenv('API_HOST')\n    return native_hash(x)\n"),
-            ("native/src/lib.rs", "#[pyfunction]\npub fn native_hash(s: &str) -> String { s.to_owned() }\n"),
-            ("frontend/app.ts", "export async function loadItem(id: string) {\n    return fetch(`/api/v1/items/${id}`);\n}\n"),
-            ("tests/test_core.py", "from backend.core import fetch_core\ndef test_fetch():\n    assert fetch_core('a')\n"),
+            (
+                "backend/server.py",
+                "@app.get('/api/v1/items/{item_id}')\ndef get_item(item_id: str):\n    return fetch_core(item_id)\n",
+            ),
+            (
+                "backend/core.py",
+                "import os\ndef fetch_core(x: str):\n    k = os.getenv('API_HOST')\n    return native_hash(x)\n",
+            ),
+            (
+                "native/src/lib.rs",
+                "#[pyfunction]\npub fn native_hash(s: &str) -> String { s.to_owned() }\n",
+            ),
+            (
+                "frontend/app.ts",
+                "export async function loadItem(id: string) {\n    return fetch(`/api/v1/items/${id}`);\n}\n",
+            ),
+            (
+                "tests/test_core.py",
+                "from backend.core import fetch_core\ndef test_fetch():\n    assert fetch_core('a')\n",
+            ),
         ];
 
         let uasts: Vec<_> = fixtures
@@ -587,8 +602,14 @@ mod tests {
     fn tarjan_scc_detects_import_cycle_and_kahn_layers_foundation() {
         let fixtures = [
             ("pkg/base.py", "def util():\n    return 1\n"),
-            ("pkg/a.py", "from pkg.b import fb\nfrom pkg.base import util\ndef fa():\n    return fb() + util()\n"),
-            ("pkg/b.py", "from pkg.a import fa\ndef fb():\n    return fa()\n"),
+            (
+                "pkg/a.py",
+                "from pkg.b import fb\nfrom pkg.base import util\ndef fa():\n    return fb() + util()\n",
+            ),
+            (
+                "pkg/b.py",
+                "from pkg.a import fa\ndef fb():\n    return fa()\n",
+            ),
         ];
         let uasts: Vec<_> = fixtures
             .iter()

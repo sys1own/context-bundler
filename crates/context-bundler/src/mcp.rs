@@ -7,12 +7,12 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use context_bundler_core::error::Result;
 use context_bundler_core::packer::render::OutputFormat;
 use context_bundler_core::pipeline::{
-    analyze_repository, bundle_from_snapshot, check_freshness, BundleOptions,
+    BundleOptions, analyze_repository, bundle_from_snapshot, check_freshness,
 };
 
 pub fn run_mcp_stdio(

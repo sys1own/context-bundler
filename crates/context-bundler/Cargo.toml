@@ -24,7 +24,8 @@ name = "context-bundler"
 path = "src/main.rs"
 
 [dependencies]
-context-bundler-core = { version = "0.1.0", path = "../context-bundler-core" }
+context-bundler-core.workspace = true
+context-ir.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

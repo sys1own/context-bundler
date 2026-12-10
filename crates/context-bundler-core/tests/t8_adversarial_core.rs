@@ -11,8 +11,8 @@ use context_bundler_core::llm::providers::{
 };
 use context_bundler_core::packer::count_tokens;
 use context_bundler_core::packer::render::OutputFormat;
-use context_bundler_core::pipeline::{analyze_repository, bundle_from_snapshot, BundleOptions};
-use context_bundler_core::uast::{parse_file_uast, ParseStatus};
+use context_bundler_core::pipeline::{BundleOptions, analyze_repository, bundle_from_snapshot};
+use context_bundler_core::uast::{ParseStatus, parse_file_uast};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

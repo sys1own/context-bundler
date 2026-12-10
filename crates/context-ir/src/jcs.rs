@@ -11,10 +11,10 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::error::{ContextBundlerError, Result};
+use crate::error::{CryptoError, Result};
 
 /// 1-byte domain separation tags (`0x01`–`0x06`) per Part 2 §1.
 pub const DOMAIN_UAST_BODY: u8 = 0x01;
@@ -167,10 +167,9 @@ impl<'de> serde::Deserialize<'de> for AdmittedJson {
 /// Rejects duplicate keys, `NaN`/`Infinity`, `-0.0`, unsafe integers, and excessive nesting depth.
 pub fn jcs_canonicalize_str(json_str: &str) -> Result<String> {
     let admitted: AdmittedJson = serde_json::from_str(json_str)
-        .map_err(|e| ContextBundlerError::Crypto(format!("RFC 8785 JCS admission error: {e}")))?;
-    serde_json_canonicalizer::to_string(&admitted.value).map_err(|e| {
-        ContextBundlerError::Crypto(format!("RFC 8785 JCS canonicalization error: {e}"))
-    })
+        .map_err(|e| CryptoError(format!("RFC 8785 JCS admission error: {e}")))?;
+    serde_json_canonicalizer::to_string(&admitted.value)
+        .map_err(|e| CryptoError(format!("RFC 8785 JCS canonicalization error: {e}")))
 }
 
 /// Canonicalize any `Serialize` Rust value via RFC 8785 JCS.
@@ -178,10 +177,10 @@ pub fn jcs_canonicalize_value<T: Serialize>(value: &T) -> Result<String> {
     // First validate directly via serde_json_canonicalizer so NaN/Inf floats are rejected
     // (serde_json::to_string silently turns NaN/Inf into `null`).
     let _ = serde_json_canonicalizer::to_string(value)
-        .map_err(|e| ContextBundlerError::Crypto(format!("RFC 8785 JCS value error: {e}")))?;
+        .map_err(|e| CryptoError(format!("RFC 8785 JCS value error: {e}")))?;
     // Then serialize via serde_json (which preserves `-0.0` and duplicate map keys) and run admission.
     let raw = serde_json::to_string(value)
-        .map_err(|e| ContextBundlerError::Crypto(format!("JSON serialization error: {e}")))?;
+        .map_err(|e| CryptoError(format!("JSON serialization error: {e}")))?;
     jcs_canonicalize_str(&raw)
 }
 

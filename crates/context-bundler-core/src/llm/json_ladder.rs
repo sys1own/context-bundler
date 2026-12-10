@@ -272,11 +272,10 @@ mod tests {
 
     #[test]
     fn rejects_deepseek_u0020_whitespace_only_and_unknown_fields() {
-        assert!(decode_with_ladder::<ArchitecturalSpine>(
-            "     \n\t  ",
-            DecodingTier::TierCJsonMode
-        )
-        .is_err());
+        assert!(
+            decode_with_ladder::<ArchitecturalSpine>("     \n\t  ", DecodingTier::TierCJsonMode)
+                .is_err()
+        );
 
         let unknown_field = r#"{
             "repo_summary": "ok",
@@ -287,11 +286,10 @@ mod tests {
             "top_modification_traps": [],
             "hallucinated_extra_key": true
         }"#;
-        assert!(decode_with_ladder::<ArchitecturalSpine>(
-            unknown_field,
-            DecodingTier::TierCJsonMode
-        )
-        .is_err());
+        assert!(
+            decode_with_ladder::<ArchitecturalSpine>(unknown_field, DecodingTier::TierCJsonMode)
+                .is_err()
+        );
 
         // DeepSeek Tier-C omitted empty arrays should deserialize cleanly via #[serde(default)]
         let sparse_deepseek = r#"{"repo_summary": "Minimal valid spine."}"#;
