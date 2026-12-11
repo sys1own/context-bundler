@@ -186,19 +186,13 @@ impl OracleSidecar {
         }
     }
 
-    pub fn write(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let raw = serde_json::to_vec(self)?;
-        let z = zstd::encode_all(&raw[..], 3).map_err(ContextBundlerError::Io)?;
-        std::fs::write(path, z)?;
-        Ok(())
+        zstd::encode_all(&raw[..], 3).map_err(ContextBundlerError::Io)
     }
 
-    pub fn read(path: &Path) -> Result<Self> {
-        let z = std::fs::read(path)?;
-        let raw = zstd::decode_all(&z[..]).map_err(ContextBundlerError::Io)?;
+    pub fn from_bytes(z: &[u8]) -> Result<Self> {
+        let raw = zstd::decode_all(z).map_err(ContextBundlerError::Io)?;
         let s: Self = serde_json::from_slice(&raw)?;
         if s.format != ORACLE_FORMAT {
             return Err(ContextBundlerError::InvalidConfig(format!(
@@ -206,5 +200,21 @@ impl OracleSidecar {
             )));
         }
         Ok(s)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        if let Some(p) = path.parent() {
+            if !p.as_os_str().is_empty() {
+                std::fs::create_dir_all(p)?;
+            }
+        }
+        let z = self.to_bytes()?;
+        std::fs::write(path, z)?;
+        Ok(())
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let z = std::fs::read(path)?;
+        Self::from_bytes(&z)
     }
 }

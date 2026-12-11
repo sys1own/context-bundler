@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use context_bundler_core::packer::count_tokens;
 use context_ir::schema::*;
 use context_ir::{
-    BuildCertificate, BuildTelemetry, RtceMetrics, bytes_blake3_0x01, oracle_lock_hash,
-    text_blake3_0x01,
+    BuildCertificate, BuildTelemetry, IrPackage, PackageError, RtceMetrics, bytes_blake3_0x01,
+    oracle_lock_hash, text_blake3_0x01,
 };
 
 use crate::assemble::{OutFile, append_fragments, render_module, render_workspace};
@@ -77,33 +77,95 @@ pub struct CompileOutcome {
     pub warnings: Vec<String>,
 }
 
+pub fn map_package_err(e: PackageError) -> BuilderError {
+    match e {
+        PackageError::Security(msg) => BuilderError::IrValidationFailed(msg),
+        PackageError::InvalidManifest(msg) => BuilderError::IrValidationFailed(msg),
+        PackageError::Parse(_) => BuilderError::IrValidationFailed(e.format_diagnostics()),
+        PackageError::Io(io) => BuilderError::RuntimeIo(io.to_string()),
+    }
+}
+
+pub fn load_package(path: &Path) -> Result<IrPackage> {
+    IrPackage::load(path).map_err(map_package_err)
+}
+
+pub fn load_package_for_edit(path: &Path) -> Result<IrPackage> {
+    IrPackage::load_for_edit(path).map_err(map_package_err)
+}
+
 pub fn load_ir(path: &Path) -> Result<CbirBundle> {
-    context_ir::load_bundle_from_path(path).map_err(|diags| {
-        let lines: Vec<String> = diags
-            .iter()
-            .take(32)
-            .map(|d| {
-                format!(
-                    "{}:{}:{} {} {} ({})",
-                    d.file, d.line, d.column, d.code, d.message, d.hint
-                )
-            })
-            .collect();
-        BuilderError::IrValidationFailed(lines.join("\n"))
-    })
+    Ok(load_package(path)?.bundle)
+}
+
+fn fill_oracle_from_sidecar(
+    bundle: &mut CbirBundle,
+    sc: &context_bundler_core::pack_ir::sidecar::OracleSidecar,
+) -> Result<()> {
+    if !bundle.oracle.oracle_lock_blake3.is_empty()
+        && !sc.oracle_lock_blake3.is_empty()
+        && sc.oracle_lock_blake3 != bundle.oracle.oracle_lock_blake3
+    {
+        return Err(BuilderError::OracleOrLockViolation {
+            what: format!(
+                "oracle sidecar 0x0B lock `{}` does not match bundle `{}`",
+                sc.oracle_lock_blake3, bundle.oracle.oracle_lock_blake3
+            ),
+        });
+    }
+    for s in &sc.files {
+        if !s.blake3.is_empty() && text_blake3_0x01(&s.content) != s.blake3 {
+            return Err(BuilderError::OracleOrLockViolation {
+                what: format!(
+                    "oracle sidecar file `{}` does not match its recorded 0x01 digest",
+                    s.rel_path
+                ),
+            });
+        }
+    }
+    for f in &mut bundle.oracle.test_files {
+        if let Some(s) = sc.files.iter().find(|s| s.rel_path == f.rel_path) {
+            if !f.blake3.is_empty() && text_blake3_0x01(&s.content) != f.blake3 {
+                return Err(BuilderError::OracleOrLockViolation {
+                    what: format!(
+                        "oracle sidecar file `{}` does not match bundle 0x01 digest",
+                        f.rel_path
+                    ),
+                });
+            }
+            if f.content.is_empty() {
+                f.content = s.content.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fill sidecar-held oracle content (no verification).
 pub fn attach_oracle_content(bundle: &mut CbirBundle, sidecar: Option<&Path>) -> Result<()> {
     if let Some(p) = sidecar {
         let sc = context_bundler_core::pack_ir::sidecar::OracleSidecar::read(p)?;
-        for f in &mut bundle.oracle.test_files {
-            if f.content.is_empty() {
-                if let Some(s) = sc.files.iter().find(|s| s.rel_path == f.rel_path) {
-                    f.content = s.content.clone();
-                }
-            }
-        }
+        fill_oracle_from_sidecar(bundle, &sc)?;
+    }
+    Ok(())
+}
+
+/// Fill oracle content from an explicit `--oracle` path, or auto-discovered embedded/directory oracle.
+pub fn attach_oracle_from_package(
+    pkg: &mut IrPackage,
+    explicit_oracle: Option<&Path>,
+) -> Result<()> {
+    if let Some(p) = explicit_oracle {
+        attach_oracle_content(&mut pkg.bundle, Some(p))?;
+    } else if let Some(ref bytes) = pkg.embedded_oracle {
+        let sc = context_bundler_core::pack_ir::sidecar::OracleSidecar::from_bytes(bytes).map_err(
+            |e| BuilderError::OracleOrLockViolation {
+                what: format!("invalid embedded oracle sidecar: {e}"),
+            },
+        )?;
+        fill_oracle_from_sidecar(&mut pkg.bundle, &sc)?;
+    } else if let Some(ref p) = pkg.oracle_path {
+        attach_oracle_content(&mut pkg.bundle, Some(p))?;
     }
     Ok(())
 }
@@ -111,6 +173,19 @@ pub fn attach_oracle_content(bundle: &mut CbirBundle, sidecar: Option<&Path>) ->
 /// Fill sidecar-held oracle content, then verify every file hash and the `0x0B` lock. Fail closed on mismatch.
 pub fn attach_and_verify_oracle(bundle: &mut CbirBundle, sidecar: Option<&Path>) -> Result<()> {
     attach_oracle_content(bundle, sidecar)?;
+    verify_oracle_locks(bundle)
+}
+
+/// Auto-load oracle from `pkg` (unless overridden by `explicit_oracle`) and verify `0x01` + `0x0B` locks.
+pub fn attach_and_verify_oracle_from_package(
+    pkg: &mut IrPackage,
+    explicit_oracle: Option<&Path>,
+) -> Result<()> {
+    attach_oracle_from_package(pkg, explicit_oracle)?;
+    verify_oracle_locks(&pkg.bundle)
+}
+
+fn verify_oracle_locks(bundle: &CbirBundle) -> Result<()> {
     for f in &bundle.oracle.test_files {
         if f.content.is_empty() {
             return Err(BuilderError::OracleOrLockViolation {
@@ -302,8 +377,9 @@ impl Ctx<'_> {
 /// Mode 1 / Mode 3 compilation.
 pub async fn compile(opts: CompileOptions) -> Result<CompileOutcome> {
     let t0 = Instant::now();
-    let mut bundle = load_ir(&opts.ir)?;
-    attach_and_verify_oracle(&mut bundle, opts.oracle.as_deref())?;
+    let mut pkg = load_package(&opts.ir)?;
+    attach_and_verify_oracle_from_package(&mut pkg, opts.oracle.as_deref())?;
+    let mut bundle = pkg.bundle;
     context_ir::seal_bundle(&mut bundle);
     let s1 = stage1(&bundle)?;
     let base = match &opts.base {
@@ -729,8 +805,9 @@ pub struct VerifyOptions {
 
 pub fn verify(opts: &VerifyOptions) -> Result<(BuildCertificate, GateReport)> {
     let t0 = Instant::now();
-    let mut bundle = load_ir(&opts.ir)?;
-    attach_and_verify_oracle(&mut bundle, opts.oracle.as_deref())?;
+    let mut pkg = load_package(&opts.ir)?;
+    attach_and_verify_oracle_from_package(&mut pkg, opts.oracle.as_deref())?;
+    let mut bundle = pkg.bundle;
     context_ir::seal_bundle(&mut bundle);
     stage1(&bundle)?;
     let skip = skip_set(&opts.skip_gates);

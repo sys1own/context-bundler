@@ -82,7 +82,7 @@ fn aopts(
 ) -> ApplyOptions {
     ApplyOptions {
         ir: p.ir.clone(),
-        base: base.to_path_buf(),
+        base: Some(base.to_path_buf()),
         out,
         oracle: Some(p.oracle.clone()),
         sandbox: sandbox(),

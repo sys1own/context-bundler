@@ -4,7 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use context_ir::{EmittedLayout, IrLayout, emit_auto, emit_single};
+use context_ir::{
+    DEFAULT_EMBEDDED_BASE, DEFAULT_EMBEDDED_ORACLE, EmittedLayout, IrLayout, IrPackage,
+    bytes_blake3_0x01, emit_auto, emit_single, write_atomic,
+};
 
 use super::distill::{
     BluCache, EncoderConfig, EncoderEstimate, EncoderReport, distill_blus, estimate_encoder,
@@ -15,12 +18,14 @@ use crate::error::{ContextBundlerError, Result};
 use crate::llm::providers::LlmProvider;
 use crate::packer::count_tokens;
 
-/// IR layout request; `Auto` switches to the sharded layout above 80k tokens.
+/// IR layout request; `Auto` switches to the sharded layout above 80k tokens
+/// (or `Zip` when `--out` ends with `.zip` / `.cbir.zip`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutChoice {
     Auto,
     Single,
     Sharded,
+    Zip,
 }
 
 pub const AUTO_SHARD_THRESHOLD_TOKENS: usize = 80_000;
@@ -31,6 +36,10 @@ pub struct PackIrRun {
     pub layout: LayoutChoice,
     pub with_base: Option<PathBuf>,
     pub oracle_out: Option<PathBuf>,
+    pub embed_base: bool,
+    pub embed_oracle: bool,
+    /// Optional override for the auto-sharding token threshold (defaults to 80,000).
+    pub shard_threshold_tokens: Option<usize>,
     pub no_llm: bool,
     pub dry_run: bool,
     pub provider: Option<Arc<dyn LlmProvider>>,
@@ -49,6 +58,7 @@ pub struct PackIrOutcome {
     pub ir_tokens: usize,
     pub raw_tokens: usize,
     pub sharded: bool,
+    pub zip: bool,
 }
 
 pub fn default_blu_cache_path() -> PathBuf {
@@ -57,43 +67,42 @@ pub fn default_blu_cache_path() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("context-bundler-blu-cache.redb"))
 }
 
-fn write_layout(
-    layout: EmittedLayout,
-    out: &Path,
-    written: &mut Vec<PathBuf>,
-) -> Result<(usize, bool)> {
-    match layout {
-        EmittedLayout::Single(text) => {
-            if let Some(p) = out.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::write(out, &text)?;
-            written.push(out.to_path_buf());
-            Ok((count_tokens(&text), false))
-        }
-        EmittedLayout::Sharded(sb) => {
-            std::fs::create_dir_all(out)?;
-            let mut toks = count_tokens(&sb.index_toml);
-            let idx = out.join("index.cbir.toml");
-            std::fs::write(&idx, &sb.index_toml)?;
-            written.push(idx);
-            for (rel, content) in &sb.shards {
-                let p = out.join(rel);
-                if let Some(d) = p.parent() {
-                    std::fs::create_dir_all(d)?;
-                }
-                std::fs::write(&p, content)?;
-                toks += count_tokens(content);
-                written.push(p);
-            }
-            Ok((toks, true))
+fn is_zip_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+fn relative_sidecar_ref(dir: &Path, target: &Path) -> Option<String> {
+    if let Ok(rel) = target.strip_prefix(dir) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    if let (Some(dp), Some(tp), Some(name)) = (dir.parent(), target.parent(), target.file_name()) {
+        if dp == tp {
+            return Some(format!("../{}", name.to_string_lossy()));
         }
     }
+    None
 }
 
 pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
+    let effective_layout = match run.layout {
+        LayoutChoice::Auto if is_zip_extension(&run.out) => LayoutChoice::Zip,
+        other => other,
+    };
+
+    if run.embed_base && effective_layout == LayoutChoice::Single {
+        return Err(ContextBundlerError::InvalidConfig(
+            "--embed-base cannot be combined with --layout single (single Markdown cannot hold binary blobs); use --layout zip or --layout sharded".into(),
+        ));
+    }
+    if run.embed_oracle && effective_layout == LayoutChoice::Single {
+        return Err(ContextBundlerError::InvalidConfig(
+            "--embed-oracle cannot be combined with --layout single; use --layout zip, --layout sharded, or --oracle-out <FILE>".into(),
+        ));
+    }
+
     let mut opts = run.opts.clone();
-    opts.collect_base = run.with_base.is_some() && !run.dry_run;
+    opts.collect_base = (run.with_base.is_some() || run.embed_base) && !run.dry_run;
     let mut plan = plan_pack_ir(&opts)?;
     let cache = if run.no_llm {
         None
@@ -126,6 +135,7 @@ pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
             ir_tokens: 0,
             raw_tokens,
             sharded: false,
+            zip: effective_layout == LayoutChoice::Zip,
         });
     }
 
@@ -139,18 +149,145 @@ pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
         report = Some(distill_blus(&mut plan, provider, cache.as_ref(), &run.encoder).await?);
     }
 
-    let requested = match run.layout {
+    let threshold = run
+        .shard_threshold_tokens
+        .unwrap_or(AUTO_SHARD_THRESHOLD_TOKENS);
+    let tok = |s: &str| count_tokens(s);
+    let mut written = Vec::new();
+
+    if effective_layout == LayoutChoice::Zip {
+        let layout = emit_auto(&plan.bundle, None, threshold, &tok);
+        let (ir_tokens, internal_layout) = match &layout {
+            EmittedLayout::Single(text) => (count_tokens(text), IrLayout::Single),
+            EmittedLayout::Sharded(sb) => {
+                let mut t = count_tokens(&sb.index_toml);
+                for (_, c) in &sb.shards {
+                    t += count_tokens(c);
+                }
+                (t, IrLayout::Sharded)
+            }
+        };
+
+        let base_bytes = if let Some(base_path) = &run.with_base {
+            let baseline = emit_single(&plan.bundle);
+            BaseSidecar::create(base_path, &plan.base_files, &baseline, &plan.bundle)?;
+            written.push(base_path.clone());
+            Some(std::fs::read(base_path)?)
+        } else if run.embed_base {
+            let baseline = emit_single(&plan.bundle);
+            let tmp = std::env::temp_dir().join(format!(
+                "cbir-embed-base-{}-{}.cbir-base",
+                std::process::id(),
+                plan.bundle.header.bundle_root_blake3
+            ));
+            BaseSidecar::create(&tmp, &plan.base_files, &baseline, &plan.bundle)?;
+            let bytes = std::fs::read(&tmp)?;
+            let _ = std::fs::remove_file(&tmp);
+            Some(bytes)
+        } else {
+            None
+        };
+
+        let oracle_bytes = if run.oracle_out.is_some() || run.embed_oracle {
+            let sc = OracleSidecar::from_bundle(&plan.bundle);
+            if let Some(oracle_path) = &run.oracle_out {
+                sc.write(oracle_path)?;
+                written.push(oracle_path.clone());
+            }
+            Some(sc.to_bytes()?)
+        } else {
+            None
+        };
+
+        IrPackage::write_zip(
+            &plan.bundle,
+            &run.out,
+            internal_layout,
+            oracle_bytes.as_deref(),
+            base_bytes.as_deref(),
+        )
+        .map_err(|e| ContextBundlerError::InvalidConfig(e.to_string()))?;
+        written.push(run.out.clone());
+
+        let raw_tokens = plan.stats.raw_tokens;
+        return Ok(PackIrOutcome {
+            plan,
+            estimate: None,
+            report,
+            written,
+            ir_tokens,
+            raw_tokens,
+            sharded: internal_layout == IrLayout::Sharded,
+            zip: true,
+        });
+    }
+
+    let requested = match effective_layout {
         LayoutChoice::Auto => None,
         LayoutChoice::Single => Some(IrLayout::Single),
         LayoutChoice::Sharded => Some(IrLayout::Sharded),
+        LayoutChoice::Zip => unreachable!(),
     };
-    let tok = |s: &str| count_tokens(s);
-    let layout = emit_auto(&plan.bundle, requested, AUTO_SHARD_THRESHOLD_TOKENS, &tok);
-    let mut written = Vec::new();
-    let (ir_tokens, sharded) = write_layout(layout, &run.out, &mut written)?;
+    let layout = emit_auto(&plan.bundle, requested, threshold, &tok);
+    let (ir_tokens, sharded) = match layout {
+        EmittedLayout::Single(text) => {
+            if run.embed_base {
+                return Err(ContextBundlerError::InvalidConfig(
+                    "--embed-base cannot be combined with single-file output; use --layout zip or --layout sharded".into(),
+                ));
+            }
+            if run.embed_oracle {
+                return Err(ContextBundlerError::InvalidConfig(
+                    "--embed-oracle cannot be combined with single-file output; use --layout zip or --layout sharded".into(),
+                ));
+            }
+            write_atomic(&run.out, text.as_bytes())
+                .map_err(|e| ContextBundlerError::InvalidConfig(e.to_string()))?;
+            written.push(run.out.clone());
+            (count_tokens(&text), false)
+        }
+        EmittedLayout::Sharded(_) => {
+            std::fs::create_dir_all(&run.out)?;
+            let mut base_file_ref: Option<String> = None;
+            let mut base_blake3: Option<String> = None;
+            if run.embed_base {
+                let p = run.out.join(DEFAULT_EMBEDDED_BASE);
+                let baseline = emit_single(&plan.bundle);
+                BaseSidecar::create(&p, &plan.base_files, &baseline, &plan.bundle)?;
+                let b = std::fs::read(&p)?;
+                base_blake3 = Some(bytes_blake3_0x01(&b));
+                base_file_ref = Some(DEFAULT_EMBEDDED_BASE.to_owned());
+                written.push(p);
+            }
+            let mut oracle_file_ref: Option<String> = None;
+            if run.embed_oracle {
+                let p = run.out.join(DEFAULT_EMBEDDED_ORACLE);
+                OracleSidecar::from_bundle(&plan.bundle).write(&p)?;
+                oracle_file_ref = Some(DEFAULT_EMBEDDED_ORACLE.to_owned());
+                written.push(p);
+            } else if let Some(oracle_path) = &run.oracle_out {
+                oracle_file_ref = relative_sidecar_ref(&run.out, oracle_path);
+            }
+            let (sb, _manifest) = IrPackage::write_sharded_dir(
+                &plan.bundle,
+                &run.out,
+                oracle_file_ref,
+                base_file_ref,
+                base_blake3,
+            )
+            .map_err(|e| ContextBundlerError::InvalidConfig(e.to_string()))?;
+            let mut toks = count_tokens(&sb.index_toml);
+            written.push(run.out.join("index.cbir.toml"));
+            written.push(run.out.join(context_ir::PACKAGE_MANIFEST_NAME));
+            for (rel, content) in &sb.shards {
+                toks += count_tokens(content);
+                written.push(run.out.join(rel));
+            }
+            (toks, true)
+        }
+    };
 
     if let Some(base_path) = &run.with_base {
-        // the baseline IR stored in the sidecar is always the canonical single-document emission
         let baseline = emit_single(&plan.bundle);
         BaseSidecar::create(base_path, &plan.base_files, &baseline, &plan.bundle)?;
         written.push(base_path.clone());
@@ -168,5 +305,6 @@ pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
         ir_tokens,
         raw_tokens,
         sharded,
+        zip: false,
     })
 }

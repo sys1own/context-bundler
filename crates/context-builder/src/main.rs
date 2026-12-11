@@ -30,7 +30,7 @@ struct Cli {
 enum Commands {
     /// Clean-room Mode 1 compilation (or Mode 3 scaffold with --scaffold-only)
     Compile {
-        /// Path to a `.cbir.md` file or a sharded IR directory
+        /// Path to a `.cbir.md` file, sharded directory (`index.cbir.toml`), or `.cbir.zip` archive
         ir: PathBuf,
         #[arg(long)]
         out: PathBuf,
@@ -52,8 +52,9 @@ enum Commands {
     /// Differential Mode 2: apply IR edits to a baseline, regenerating only dirty units
     Apply {
         ir: PathBuf,
+        /// Baseline directory or `.cbir-base` file (optional if `<IR>` contains an embedded `base.cbir-base`)
         #[arg(long)]
-        base: PathBuf,
+        base: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
         #[command(flatten)]
@@ -112,6 +113,28 @@ enum Commands {
         allow_host_exec: bool,
         #[arg(long, default_value_t = 1.0)]
         max_cost_usd: f64,
+    },
+    /// Extract and validate a `.cbir.zip` archive into an editable directory
+    Unpack {
+        /// Path to a `.cbir.zip` archive
+        zip: PathBuf,
+        /// Destination directory for the extracted bundle and sidecars
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Validate and deterministically pack an IR directory or `.cbir.md` file into a sealed `.cbir.zip`
+    Pack {
+        /// Path to an IR directory (`index.cbir.toml`), unpacked bundle directory, or single `.cbir.md` file
+        ir: PathBuf,
+        /// Destination `.cbir.zip` archive path
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional `.cbir-base` file to embed inside the archive (overrides any discovered sidecar)
+        #[arg(long, value_name = "FILE")]
+        with_base: Option<PathBuf>,
+        /// Optional `.cbir.oracle` file to embed inside the archive (overrides any discovered sidecar)
+        #[arg(long, value_name = "FILE")]
+        oracle: Option<PathBuf>,
     },
 }
 
@@ -506,6 +529,61 @@ async fn run(cli: Cli) -> Result<i32, BuilderError> {
                 llm,
             })
             .await?;
+            Ok(EXIT_OK)
+        }
+        Commands::Unpack { zip, out } => {
+            let pkg = context_ir::IrPackage::unpack_zip(&zip, &out)
+                .map_err(context_builder_core::compile::map_package_err)?;
+            eprintln!(
+                "unpacked {} ({:?} layout, {} modules, bundle_root={}) -> {}",
+                zip.display(),
+                pkg.layout,
+                pkg.bundle.modules.len(),
+                pkg.bundle.header.bundle_root_blake3,
+                out.display()
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Pack {
+            ir,
+            out,
+            with_base,
+            oracle,
+        } => {
+            let pkg = context_builder_core::compile::load_package_for_edit(&ir)?;
+            let oracle_bytes = if let Some(ref p) = oracle {
+                Some(std::fs::read(p)?)
+            } else if let Some(ref b) = pkg.embedded_oracle {
+                Some(b.clone())
+            } else if let Some(ref p) = pkg.oracle_path {
+                Some(std::fs::read(p)?)
+            } else {
+                None
+            };
+            let base_bytes = if let Some(ref p) = with_base {
+                Some(std::fs::read(p)?)
+            } else if let Some(ref b) = pkg.embedded_base {
+                Some(b.clone())
+            } else if let Some(ref p) = pkg.base_path {
+                Some(std::fs::read(p)?)
+            } else {
+                None
+            };
+            let manifest = context_ir::IrPackage::write_zip(
+                &pkg.bundle,
+                &out,
+                pkg.layout,
+                oracle_bytes.as_deref(),
+                base_bytes.as_deref(),
+            )
+            .map_err(context_builder_core::compile::map_package_err)?;
+            eprintln!(
+                "packed {} ({:?} layout, bundle_root={}) -> {}",
+                ir.display(),
+                manifest.layout,
+                manifest.bundle_root_blake3,
+                out.display()
+            );
             Ok(EXIT_OK)
         }
     }

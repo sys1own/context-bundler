@@ -2,15 +2,18 @@
 //! stdout carries only JSON-RPC envelopes; every diagnostic goes to stderr.
 
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use context_ir::schema::*;
-use context_ir::{IrLayout, emit_auto, emit_sharded, emit_single, seal_bundle};
+use context_ir::{
+    IrLayout, IrPackage, IrSourceKind, PACKAGE_MANIFEST_NAME, emit_auto, emit_single, seal_bundle,
+    write_atomic,
+};
 
 use crate::apply::{ApplyOptions, apply};
-use crate::compile::{LlmSettings, VerifyOptions, load_ir, verify};
+use crate::compile::{LlmSettings, VerifyOptions, load_ir, load_package, map_package_err, verify};
 use crate::error::{BuilderError, Result};
 use crate::sandbox::SandboxMode;
 
@@ -48,48 +51,65 @@ fn tools() -> Value {
     ])
 }
 
-fn write_ir(path: &Path, b: &CbirBundle) -> Result<()> {
-    if path.is_dir() {
-        let sh = emit_sharded(b);
-        let mut staged: Vec<(PathBuf, String)> =
-            vec![(path.join("index.cbir.toml"), sh.index_toml)];
-        for (rel, text) in sh.shards {
-            staged.push((path.join(rel), text));
+fn write_ir_package(pkg: &IrPackage, b: &CbirBundle) -> Result<()> {
+    match &pkg.source {
+        IrSourceKind::ZipArchive(zip_path) => {
+            IrPackage::write_zip(
+                b,
+                zip_path,
+                pkg.layout,
+                pkg.embedded_oracle.as_deref(),
+                pkg.embedded_base.as_deref(),
+            )
+            .map_err(map_package_err)?;
+            // Re-verify the written archive fail-closed.
+            load_package(zip_path)?;
+            Ok(())
         }
-        // validate the new bundle by parsing it from a scratch copy before touching the real files
-        let scratch = path.with_file_name(format!(".cbir-mcp-scratch.{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        for (p, t) in &staged {
-            let rel = p.strip_prefix(path).unwrap_or(p);
-            let q = scratch.join(rel);
-            if let Some(d) = q.parent() {
-                std::fs::create_dir_all(d)?;
+        IrSourceKind::ShardedDir { dir, .. } => {
+            let oracle_file = pkg.manifest.as_ref().and_then(|m| m.oracle_file.clone());
+            let base_file = pkg.manifest.as_ref().and_then(|m| m.base_file.clone());
+            let base_blake3 = pkg.manifest.as_ref().and_then(|m| m.base_blake3.clone());
+            IrPackage::write_sharded_dir(b, dir, oracle_file, base_file, base_blake3)
+                .map_err(map_package_err)?;
+            load_package(dir)?;
+            Ok(())
+        }
+        IrSourceKind::UnpackedSingleDir { dir, bundle_path } => {
+            let text = emit_single(b);
+            write_atomic(bundle_path, text.as_bytes()).map_err(map_package_err)?;
+            if let Some(mut m) = pkg.manifest.clone() {
+                m.bundle_root_blake3 = b.header.bundle_root_blake3.clone();
+                if m.oracle_lock_blake3.is_some() {
+                    m.oracle_lock_blake3 = Some(b.oracle.oracle_lock_blake3.clone());
+                }
+                let raw = format!(
+                    "{}\n",
+                    toml::to_string(&m)
+                        .map_err(|e| BuilderError::RuntimeIo(e.to_string()))?
+                        .trim_end_matches('\n')
+                );
+                write_atomic(&dir.join(PACKAGE_MANIFEST_NAME), raw.as_bytes())
+                    .map_err(map_package_err)?;
             }
-            std::fs::write(q, t)?;
+            load_package(dir)?;
+            Ok(())
         }
-        let check = load_ir(&scratch);
-        let _ = std::fs::remove_dir_all(&scratch);
-        check?;
-        for (p, t) in staged {
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d)?;
+        IrSourceKind::SingleFile(path) => {
+            let text = emit_single(b);
+            let tmp = path.with_extension("cbir-tmp");
+            std::fs::write(&tmp, &text)?;
+            if let Err(e) = load_ir(&tmp) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
             }
-            std::fs::write(p, t)?;
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            Ok(())
         }
-        return Ok(());
     }
-    let text = emit_single(b);
-    let tmp = path.with_extension("cbir-tmp");
-    std::fs::write(&tmp, &text)?;
-    if let Err(e) = load_ir(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
 }
 
 fn find_module<'a>(b: &'a CbirBundle, rel: &str) -> Option<&'a CbirModule> {
@@ -100,7 +120,8 @@ fn tool_read(cfg: &McpConfig, args: &Value) -> Result<Value> {
     let rel = args["rel_path"]
         .as_str()
         .ok_or_else(|| BuilderError::IrValidationFailed("rel_path is required".into()))?;
-    let mut b = load_ir(&cfg.ir)?;
+    let pkg = load_package(&cfg.ir)?;
+    let mut b = pkg.bundle.clone();
     seal_bundle(&mut b);
     let m = find_module(&b, rel)
         .ok_or_else(|| BuilderError::IrValidationFailed(format!("no module `{rel}` in the IR")))?;
@@ -120,7 +141,8 @@ fn tool_patch(cfg: &McpConfig, args: &Value) -> Result<Value> {
     let patches = args["patches"]
         .as_array()
         .ok_or_else(|| BuilderError::IrValidationFailed("patches must be an array".into()))?;
-    let mut b = load_ir(&cfg.ir)?;
+    let pkg = load_package(&cfg.ir)?;
+    let mut b = pkg.bundle.clone();
     seal_bundle(&mut b);
     let mi = b
         .modules
@@ -179,26 +201,24 @@ fn tool_patch(cfg: &McpConfig, args: &Value) -> Result<Value> {
     }
     seal_bundle(&mut b);
     let new_merkle = b.modules[mi].module_merkle_blake3.clone();
-    write_ir(&cfg.ir, &b)?;
+    write_ir_package(&pkg, &b)?;
     Ok(
         json!({"rel_path": rel, "module_merkle": new_merkle, "bundle_root": b.header.bundle_root_blake3}),
     )
 }
 
 async fn tool_compile(cfg: &McpConfig, args: &Value) -> Result<Value> {
-    let base = cfg.base.clone().ok_or_else(|| {
-        BuilderError::IrValidationFailed("the server was started without --base".into())
-    })?;
     let dry = args["dry_run"].as_bool().unwrap_or(true);
     let out = args["out"].as_str().map(PathBuf::from).unwrap_or_else(|| {
-        base.with_file_name(format!(
+        let anchor = cfg.base.as_deref().unwrap_or(&cfg.ir);
+        anchor.with_file_name(format!(
             "{}-patched",
-            base.file_name().and_then(|s| s.to_str()).unwrap_or("out")
+            anchor.file_name().and_then(|s| s.to_str()).unwrap_or("out")
         ))
     });
     let r = apply(ApplyOptions {
         ir: cfg.ir.clone(),
-        base,
+        base: cfg.base.clone(),
         out,
         sandbox: Some(cfg.sandbox),
         allow_host_exec: cfg.allow_host_exec,

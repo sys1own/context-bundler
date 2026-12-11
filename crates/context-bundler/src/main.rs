@@ -452,7 +452,7 @@ async fn run_bundle(path: PathBuf, args: BundleArgs) -> context_bundler_core::er
         // `bundle --profile compilable` is an alias for `pack-ir`
         let mut p = PackIrDefaults::parse_from(["pack-ir"]).args;
         if let Some(o) = &args.out {
-            p.out = o.clone();
+            p.out = Some(o.clone());
         }
         p.no_llm = args.no_llm || !args.llm;
         p.dry_run = args.dry_run;
@@ -608,20 +608,21 @@ async fn run_bundle(path: PathBuf, args: BundleArgs) -> context_bundler_core::er
     Ok(EXIT_OK)
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum LayoutArg {
     Auto,
     Single,
     Sharded,
+    Zip,
 }
 
 #[derive(Debug, Clone, Args)]
 struct PackIrArgs {
-    /// Output file (single layout) or directory (sharded layout)
-    #[arg(long, default_value = "project.cbir.md")]
-    out: PathBuf,
+    /// Output path (defaults to project.cbir.md, project.cbir for sharded, or project.cbir.zip for zip)
+    #[arg(long)]
+    out: Option<PathBuf>,
 
-    /// IR layout: auto switches to a sharded directory above 80k tokens
+    /// IR layout: auto switches to sharded above 80k tokens (or zip when --out ends with .zip)
     #[arg(long, value_enum, default_value_t = LayoutArg::Auto)]
     layout: LayoutArg,
 
@@ -629,9 +630,17 @@ struct PackIrArgs {
     #[arg(long, value_name = "FILE")]
     with_base: Option<PathBuf>,
 
+    /// Embed `base.cbir-base` directly inside a sharded directory or `.cbir.zip` (invalid with --layout single)
+    #[arg(long)]
+    embed_base: bool,
+
     /// Also write the locked `.cbir.oracle` test-oracle sidecar to this path
     #[arg(long, value_name = "FILE")]
     oracle_out: Option<PathBuf>,
+
+    /// Embed `oracle.cbir.oracle` directly inside a sharded directory or `.cbir.zip`
+    #[arg(long)]
+    embed_oracle: bool,
 
     /// Zero-LLM encoding: BLUs carry deterministic outlines instead of distilled logic
     #[arg(long)]
@@ -712,7 +721,12 @@ async fn run_pack_ir_cmd(
             120,
         )?)
     };
-    let out_abs = args.out.clone();
+    let explicit_out = args.out.is_some();
+    let out_abs = args.out.clone().unwrap_or_else(|| match args.layout {
+        LayoutArg::Zip => PathBuf::from("project.cbir.zip"),
+        LayoutArg::Sharded => PathBuf::from("project.cbir"),
+        LayoutArg::Single | LayoutArg::Auto => PathBuf::from("project.cbir.md"),
+    });
     let run = PackIrRun {
         opts: PackIrOptions {
             target_path: path.clone(),
@@ -720,14 +734,18 @@ async fn run_pack_ir_cmd(
             cache_dir: args.cache_dir.clone(),
             ..Default::default()
         },
-        out: out_abs,
+        out: out_abs.clone(),
         layout: match args.layout {
             LayoutArg::Auto => LayoutChoice::Auto,
             LayoutArg::Single => LayoutChoice::Single,
             LayoutArg::Sharded => LayoutChoice::Sharded,
+            LayoutArg::Zip => LayoutChoice::Zip,
         },
         with_base: args.with_base.clone(),
         oracle_out: args.oracle_out.clone(),
+        embed_base: args.embed_base,
+        embed_oracle: args.embed_oracle,
+        shard_threshold_tokens: None,
         no_llm: args.no_llm,
         dry_run: args.dry_run,
         provider,
@@ -788,13 +806,36 @@ async fn run_pack_ir_cmd(
     } else {
         0.0
     };
+    let layout_desc = match (outcome.zip, outcome.sharded) {
+        (true, true) => "zip/sharded",
+        (true, false) => "zip/single",
+        (false, true) => "sharded",
+        (false, false) => "single",
+    };
     eprintln!(
         "ir: {} tokens ({} layout) from {} raw tokens (compression {:.2}x)",
-        outcome.ir_tokens,
-        if outcome.sharded { "sharded" } else { "single" },
-        outcome.raw_tokens,
-        ratio
+        outcome.ir_tokens, layout_desc, outcome.raw_tokens, ratio
     );
+    if !outcome.zip
+        && outcome.sharded
+        && explicit_out
+        && out_abs
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        let stem = out_abs
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let base_name = stem
+            .strip_suffix(".cbir.md")
+            .or_else(|| stem.strip_suffix(".md"))
+            .unwrap_or(&stem);
+        eprintln!(
+            "note: `{}` exceeded the 80,000-token single-file threshold and was emitted as a sharded directory; pass `--out {base_name}.cbir.zip` for a single portable file or `--out {base_name}.cbir` for a directory",
+            out_abs.display()
+        );
+    }
     for w in &outcome.written {
         eprintln!("wrote {}", w.display());
     }

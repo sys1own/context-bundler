@@ -59,11 +59,11 @@ Everything runs as a single statically linked binary per tool. Incremental cache
 
 - **Units.** Each function or method becomes either a BLU (behavior logic unit: signature, preconditions, postconditions, invariants, calls, constants, and a prose `logic` description) or a `@@verbatim` unit carrying its exact source.
 - **Verbatim promotion.** A unit is pinned verbatim when it is trivially short (body of at most 5 lines and 120 tokens), or when it is unsafe, SIMD, a bit-twiddling or numerical kernel, a complex regex, or carries a pragma. Verbatim units are never sent to a model.
-- **Layouts.** A single `.cbir.md` file, or a sharded directory (`index.cbir.toml` plus `layers/*.cbir.md`). `--layout auto` switches to sharded above 80,000 tokens.
+- **Layouts.** A single `.cbir.md` file, a sharded directory (`cbir-package.toml`, `index.cbir.toml`, plus `layers/*.cbir.md`), or a single deterministic portable `.cbir.zip` archive. `--layout auto` switches to sharded above 80,000 tokens and auto-infers `zip` whenever `--out` ends with `.zip` or `.cbir.zip`.
 - **Sealing.** Every level carries a domain-separated BLAKE3 hash over JCS-canonical content: `0x01` exact bytes, `0x07` interface, `0x08` BLU spec or verbatim body, `0x09` module Merkle, `0x0A` boundary contract ledger, `0x0B` oracle lock, `0x0C` bundle root, `0x0D` diagnostic fingerprint. Unit identifiers are `u_` plus 10 hex characters.
 - **Contracts.** A boundary ledger records HTTP, SSE and WebSocket endpoints, environment variables, CLI flags, FFI bridges and schema links, so a rebuild can be checked for boundary recall.
-- **Oracle.** The repository's own tests are carried as a locked oracle (inline in the IR, or in a `.cbir.oracle` sidecar). Any generated code is judged against it, and the model can never edit it.
-- **Sidecars.** `--with-base` writes `.cbir-base`, a zstd-compressed exact-bytes snapshot used to restore lockfiles, binary assets, secret-bearing files and untouched files byte for byte.
+- **Oracle.** The repository's own tests are carried as a locked oracle (inline in the IR, in an external `.cbir.oracle` sidecar, or embedded inside a sharded directory / `.cbir.zip` via `--embed-oracle`). Any generated code is judged against it, and the model can never edit it.
+- **Sidecars.** `--with-base` writes `.cbir-base`, a zstd-compressed exact-bytes snapshot used to restore lockfiles, binary assets, secret-bearing files and untouched files byte for byte. `--embed-base` places `base.cbir-base` directly inside a sharded directory or `.cbir.zip` so `context-builder apply` can auto-discover it without a manual `--base` flag.
 
 ## Fidelity modes
 
@@ -128,17 +128,23 @@ export DEEPSEEK_API_KEY="..."
 context-bundler pack-ir ./my-repo --encoder-provider deepseek --dry-run
 context-bundler pack-ir ./my-repo --encoder-provider deepseek --verify-encode --max-cost-usd 0.50 --out my.cbir.md
 
+# 1c. Or emit a single self-contained portable `.cbir.zip` archive with embedded baseline and oracle.
+context-bundler pack-ir ./my-repo --no-llm --out my.cbir.zip --embed-base --embed-oracle
+
 # 2. Mode 3: deterministic scaffold, zero LLM calls, then a static audit.
-context-builder compile my.cbir.md --out scaffold --scaffold-only
-context-builder verify my.cbir.md --target scaffold --static-only
+#    Works identically on `.cbir.md`, a sharded directory, `index.cbir.toml`, or `.cbir.zip`.
+context-builder compile my.cbir.zip --out scaffold --scaffold-only
+context-builder verify my.cbir.zip --target scaffold --static-only
 
 # 3. Mode 1: clean-room compile with Gates 1-5 and a certificate.
-context-builder compile my.cbir.md --out rebuilt --compiler-provider deepseek --dry-run
-context-builder compile my.cbir.md --out rebuilt --compiler-provider deepseek --max-cost-usd 0.75 --cert-out cert.json
+context-builder compile my.cbir.zip --out rebuilt --compiler-provider deepseek --dry-run
+context-builder compile my.cbir.zip --out rebuilt --compiler-provider deepseek --max-cost-usd 0.75 --cert-out cert.json
 
-# 4. Edit one BLU in the IR, inspect the cone for free, then apply.
-context-builder diff my.cbir.md edited.cbir.md
-context-builder apply edited.cbir.md --base rebuilt --out patched --max-cost-usd 0.25 --emit-patch changes.diff
+# 4. Unpack a `.cbir.zip` to edit a BLU in a layer shard, diff, apply (auto-using embedded base), and repack.
+context-builder unpack my.cbir.zip --out my-editable.cbir
+context-builder diff my.cbir.zip my-editable.cbir
+context-builder apply my-editable.cbir --out patched --max-cost-usd 0.25 --emit-patch changes.diff
+context-builder pack my-editable.cbir --out my-updated.cbir.zip
 ```
 
 ## CLI reference
@@ -158,17 +164,21 @@ context-builder apply edited.cbir.md --base rebuilt --out patched --max-cost-usd
 
 `bundle` flags: `--budget` (default 24000), `--format md|xml|json`, `-o/--out`, `--stdout`, `--focus` (repeatable), `--diff <GIT_REF>`, `--no-incremental`, `--cache-dir`, `--local-cache`, `--no-llm` (default), `--llm`, `--provider`, `--model`, `--base-url`, `--dry-run`, `--strict`, `--max-concurrency`.
 
-`pack-ir` flags: `--out` (default `project.cbir.md`), `--layout auto|single|sharded`, `--with-base <FILE>`, `--oracle-out <FILE>`, `--no-llm`, `--encoder-provider`, `--encoder-model`, `--base-url`, `--api-key-env`, `--verify-encode`, `--dry-run`, `--max-cost-usd` (default 1), `--max-concurrency` (1..=16, default 6), `--cache-dir`.
+`pack-ir` flags: `--out` (default `project.cbir.md` for `single`, `project.cbir` for `sharded`, `project.cbir.zip` for `zip`), `--layout auto|single|sharded|zip`, `--with-base <FILE>`, `--embed-base`, `--oracle-out <FILE>`, `--embed-oracle`, `--no-llm`, `--encoder-provider`, `--encoder-model`, `--base-url`, `--api-key-env`, `--verify-encode`, `--dry-run`, `--max-cost-usd` (default 1), `--max-concurrency` (1..=16, default 6), `--cache-dir`.
 
 ### `context-builder`
 
+All `context-builder` subcommands accept a single `.cbir.md` file, a sharded bundle directory, a direct path to `index.cbir.toml`, or a portable `.cbir.zip` archive.
+
 | Command | Description |
 |---|---|
-| `compile <IR> --out <DIR>` | Mode 1 clean-room compilation, or Mode 3 with `--scaffold-only` |
-| `apply <IR> --base <DIR\|.cbir-base> --out <DIR>` | Mode 2 differential apply |
+| `compile <IR> --out <DIR>` | Mode 1 clean-room compilation, or Mode 3 with `--scaffold-only` (auto-loads embedded oracle) |
+| `apply <IR> [--base <DIR\|.cbir-base>] --out <DIR>` | Mode 2 differential apply (auto-uses embedded `base.cbir-base` when `--base` is omitted) |
 | `verify <IR> --target <DIR>` | Zero-LLM audit of an existing workspace (Gates 1-5; `--static-only` runs Gates 1, 2 and the leak scan) |
-| `diff <OLD_IR> <NEW_IR>` | Two-tier Merkle diff and forward cone (zero LLM; `--json`) |
-| `mcp <IR>` | Stdio JSON-RPC 2.0 MCP server for IR editing and incremental compile |
+| `diff <OLD_IR> <NEW_IR>` | Two-tier Merkle diff and forward cone across any combination of file, directory, or `.cbir.zip` (`--json`) |
+| `mcp <IR>` | Stdio JSON-RPC 2.0 MCP server for IR editing and incremental compile (re-seals sharded dirs and `.cbir.zip` atomically) |
+| `unpack <ZIP> --out <DIR>` | Validate and extract a `.cbir.zip` archive into an editable directory with its sidecars |
+| `pack <IR> --out <ZIP>` | Validate and deterministically pack an IR directory or `.cbir.md` (plus optional `--with-base` / `--oracle`) into a sealed `.cbir.zip` |
 
 Shared `compile` and `apply` flags: `--oracle`, `--compiler-provider`, `--compiler-model`, `--repair-provider`, `--repair-model`, `--base-url`, `--api-key-env`, `--max-repairs` (default 3), `--max-concurrency` (default 4), `--max-cost-usd` (default 1), `--dry-run`, `--sandbox auto|container|apple-container|os|none`, `--allow-host-exec`, `--format-code`, `--skip-gates`, `--cert-out`, `--force`. `compile` adds `--scaffold-only`, `--resume <RUN_ID>` and `--base`. `apply` adds `--allow-lockfile-refresh`, `--emit-patch <FILE>` and `--in-place`.
 

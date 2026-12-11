@@ -13,6 +13,7 @@ pub mod emit;
 pub mod error;
 pub mod hash;
 pub mod jcs;
+pub mod package;
 pub mod parser;
 pub mod schema;
 pub mod validate;
@@ -30,6 +31,13 @@ pub use jcs::{
     DOMAIN_SPINE_SYNTHESIS_KEY, DOMAIN_UAST_BODY, DOMAIN_UAST_INTERFACE, commit_jcs_json,
     commit_jcs_value, domain_blake3_hex, jcs_canonicalize_str, jcs_canonicalize_value,
 };
+pub use package::{
+    DEFAULT_EMBEDDED_BASE, DEFAULT_EMBEDDED_ORACLE, DEFAULT_SHARDED_ENTRY, DEFAULT_SINGLE_ENTRY,
+    IrPackage, IrSourceKind, MAX_ZIP_DECOMPRESSION_RATIO, MAX_ZIP_ENTRIES,
+    MAX_ZIP_UNCOMPRESSED_BYTES, PACKAGE_FORMAT_VERSION, PACKAGE_MANIFEST_NAME, PackageError,
+    PackageManifest, is_zip_path, validate_archive_entry_path, verify_bundle_root_seal,
+    write_atomic,
+};
 pub use parser::{ParseOutcome, parse_bundle, parse_bundle_lossy, parse_shard_set};
 pub use schema::*;
 pub use validate::{
@@ -42,43 +50,24 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Load a bundle from a single `.cbir.md` file or a sharded directory containing `index.cbir.toml`.
+/// Load a bundle from a single `.cbir.md` file, a sharded directory (or `index.cbir.toml`),
+/// or a portable `.cbir.zip` archive.
 pub fn load_bundle_from_path(
     path: &std::path::Path,
 ) -> Result<CbirBundle, Vec<CbirParseDiagnostic>> {
-    let io_diag = |file: &str, e: std::io::Error| {
-        vec![CbirParseDiagnostic {
-            file: file.to_owned(),
+    match IrPackage::load(path) {
+        Ok(pkg) => Ok(pkg.bundle),
+        Err(PackageError::Parse(diags)) => Err(diags),
+        Err(other) => Err(vec![CbirParseDiagnostic {
+            file: path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "bundle".to_owned()),
             line: 1,
             column: 1,
-            code: "CBIR_E000_IO".to_owned(),
-            message: format!("cannot read bundle: {e}"),
-            hint: "check the path to the .cbir.md file or sharded bundle directory".to_owned(),
-        }]
-    };
-    let display = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "bundle".to_owned());
-    if path.is_dir() {
-        let index_path = path.join("index.cbir.toml");
-        let index =
-            std::fs::read_to_string(&index_path).map_err(|e| io_diag("index.cbir.toml", e))?;
-        let mut shards = Vec::new();
-        let layers = path.join("layers");
-        if let Ok(rd) = std::fs::read_dir(&layers) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e == "md") {
-                    let rel = format!("layers/{}", entry.file_name().to_string_lossy());
-                    let text = std::fs::read_to_string(&p).map_err(|e| io_diag(&rel, e))?;
-                    shards.push((rel, text));
-                }
-            }
-        }
-        parse_shard_set(&index, &shards, "index.cbir.toml")
-    } else {
-        let text = std::fs::read_to_string(path).map_err(|e| io_diag(&display, e))?;
-        parse_bundle(&text, &display)
+            code: "CBIR_E000_PACKAGE".to_owned(),
+            message: other.to_string(),
+            hint: "check the path, archive integrity, and bundle format".to_owned(),
+        }]),
     }
 }

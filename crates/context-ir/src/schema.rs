@@ -25,7 +25,7 @@ pub const DOMAIN_CBIR_BUNDLE_ROOT: u8 = 0x0C;
 pub const DOMAIN_CBIR_DIAG_FINGERPRINT: u8 = 0x0D;
 
 /// Persistent unit id. Format: `u_[0-9a-f]{10}`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UnitUid(pub String);
 
@@ -393,7 +393,7 @@ impl CbirUnitItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BehavioralLogicUnit {
     pub uid: UnitUid,

@@ -14,7 +14,8 @@ use context_ir::{
 
 use crate::assemble::SENTINEL;
 use crate::compile::{
-    LlmSettings, LoopParams, attach_oracle_content, gate_repair_loop, load_ir, module_file,
+    LlmSettings, LoopParams, attach_oracle_from_package, gate_repair_loop, load_package_for_edit,
+    module_file,
 };
 use crate::diff::{DiffReport, UnitChange, diff_bundles, summarize};
 use crate::error::{BuilderError, Result};
@@ -28,7 +29,7 @@ use crate::workspace::{BaseSource, StagedWorkspace, load_baseline, read_tree, tr
 #[derive(Clone, Default)]
 pub struct ApplyOptions {
     pub ir: PathBuf,
-    pub base: PathBuf,
+    pub base: Option<PathBuf>,
     pub out: PathBuf,
     pub oracle: Option<PathBuf>,
     pub sandbox: Option<SandboxMode>,
@@ -116,11 +117,21 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
     out
 }
 
+struct TempFileGuard(Option<PathBuf>);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
     let t0 = Instant::now();
     let mut warnings: Vec<String> = Vec::new();
-    let mut new = load_ir(&opts.ir)?;
-    attach_oracle_content(&mut new, opts.oracle.as_deref())?;
+    let mut pkg = load_package_for_edit(&opts.ir)?;
+    attach_oracle_from_package(&mut pkg, opts.oracle.as_deref())?;
+    let mut new = pkg.bundle;
     let stored_lock = new.oracle.oracle_lock_blake3.clone();
     for f in &new.oracle.test_files {
         if f.content.is_empty() {
@@ -142,7 +153,27 @@ pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
     };
     seal_bundle(&mut new);
 
-    let base = BaseSource::open(&opts.base)?;
+    let mut _temp_base_guard = TempFileGuard(None);
+    let base_path_resolved: PathBuf = if let Some(ref p) = opts.base {
+        p.clone()
+    } else if let Some(ref p) = pkg.base_path {
+        p.clone()
+    } else if let Some(ref bytes) = pkg.embedded_base {
+        let tmp = std::env::temp_dir().join(format!(
+            "cbir-apply-base-{}-{}.cbir-base",
+            std::process::id(),
+            t0.elapsed().as_nanos()
+        ));
+        std::fs::write(&tmp, bytes)?;
+        _temp_base_guard = TempFileGuard(Some(tmp.clone()));
+        tmp
+    } else {
+        return Err(BuilderError::IrValidationFailed(
+            "--base is required when the IR package does not contain an embedded base.cbir-base"
+                .to_owned(),
+        ));
+    };
+    let base = BaseSource::open(&base_path_resolved)?;
     let base_tree = load_base_tree(&base);
     let merkle = tree_merkle(&base_tree);
     let baseline_text = base
@@ -524,7 +555,11 @@ pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
 
     // ---- stage ----
     let out_dir = if opts.in_place {
-        opts.base.clone()
+        opts.base.clone().ok_or_else(|| {
+            BuilderError::IrValidationFailed(
+                "--in-place requires an explicit --base directory".into(),
+            )
+        })?
     } else {
         opts.out.clone()
     };
