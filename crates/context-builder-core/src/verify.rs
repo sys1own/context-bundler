@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use regex::Regex;
 
+use context_bundler_core::pack_ir::commands::normalize_commands;
 use context_bundler_core::pack_ir::{PackIrOptions, plan_pack_ir};
 use context_ir::schema::*;
 use context_ir::{GateVerdict, GateVerdicts};
 
 use crate::error::{BuilderError, Result};
 use crate::gates::{Gate1Result, Gate2Result, gate1_uast_parity, gate2_boundary_recall, leak_scan};
-use crate::sandbox::{Backend, ExecResult, run_command_line};
+use crate::sandbox::{Backend, ExecResult, run_command_line, run_command_line_ex};
 use crate::stage1::module_edges;
 use crate::toolchain::{
     Diagnostic, TestStats, count_oracle_tests, parse_diagnostics, parse_test_stats,
@@ -36,6 +37,9 @@ pub struct TestOutcome {
     pub diags: Vec<Diagnostic>,
     pub failed_tests: Vec<String>,
     pub skipped: bool,
+    /// `(executed, declared)` when every command succeeded but fewer tests ran than the locked oracle declares.
+    /// No function body causes that: the oracle command does not cover the whole project.
+    pub shortfall: Option<(u32, u32)>,
 }
 
 impl TestOutcome {
@@ -49,6 +53,8 @@ impl TestOutcome {
     }
 }
 
+/// Build and test commands of the oracle. Commands sealed into an older IR are normalized to the project layout
+/// (a bare `cargo test` in a workspace covers the root package only; a `pytest` run that collects nothing fails).
 pub fn default_commands(b: &CbirBundle) -> (Vec<String>, Vec<String>) {
     let mut build = b.oracle.build_commands.clone();
     let mut test = b.oracle.test_commands.clone();
@@ -72,7 +78,65 @@ pub fn default_commands(b: &CbirBundle) -> (Vec<String>, Vec<String>) {
             test.push("python -m pytest -q".to_owned());
         }
     }
-    (build, test)
+    (normalize_commands(b, &build), normalize_commands(b, &test))
+}
+
+/// Network-enabled dependency prefetch commands. They download but never execute project code (`cargo fetch`,
+/// `go mod download`, `npm ... --ignore-scripts`), and run before the offline build so a cold package cache never
+/// surfaces as an opaque Gate 3 failure. Set `CBIR_NO_PREFETCH=1` to forbid them (air-gapped runs).
+pub fn prefetch_commands(b: &CbirBundle, root: &Path) -> Vec<String> {
+    if std::env::var_os("CBIR_NO_PREFETCH").is_some_and(|v| !v.is_empty() && v != "0") {
+        return vec![];
+    }
+    let has = |k: &str| b.manifests.iter().any(|m| m.kind == k);
+    let mut v = Vec::new();
+    if has("cargo") {
+        v.push("cargo fetch".to_owned());
+    }
+    if has("go_mod") {
+        v.push("go mod download".to_owned());
+    }
+    if has("package_json") {
+        if root.join("package-lock.json").is_file() {
+            v.push("npm ci --ignore-scripts".to_owned());
+        } else {
+            v.push("npm install --ignore-scripts".to_owned());
+        }
+    }
+    v
+}
+
+/// Run the prefetch once per scratch directory. `Some(outcome)` is a failed Gate 3 (no network, bad manifest).
+fn run_prefetch(ctx: &GateCtx, backend: &Backend) -> Result<Option<BuildOutcome>> {
+    let marker = ctx.scratch.join(".prefetched");
+    if marker.exists() {
+        return Ok(None);
+    }
+    let cmds = prefetch_commands(ctx.bundle, ctx.root);
+    let mut all = String::new();
+    for c in &cmds {
+        let r = run_command_line_ex(
+            backend,
+            ctx.root,
+            c,
+            ctx.timeout,
+            Some(ctx.target_dir),
+            true,
+        )?;
+        all.push_str(&format!("$ {c}\n{}\n", r.combined()));
+        if !r.ok() {
+            let diags = parse_diagnostics(&all);
+            return Ok(Some(BuildOutcome {
+                ok: false,
+                output: all,
+                diags,
+                skipped: false,
+            }));
+        }
+    }
+    let _ = std::fs::create_dir_all(ctx.scratch);
+    let _ = std::fs::write(&marker, b"ok");
+    Ok(None)
 }
 
 pub fn run_build(
@@ -162,6 +226,14 @@ pub fn run_tests(
     let diags = parse_diagnostics(&all);
     // a green exit with fewer tests than the locked oracle declares is a fidelity failure, not a pass
     let complete = stats.total() >= expected && stats.failed == 0;
+    let shortfall =
+        (ok && stats.failed == 0 && stats.total() < expected).then(|| (stats.total(), expected));
+    if let Some((ran, declared)) = shortfall {
+        all.push_str(&format!(
+            "oracle fidelity shortfall: the test commands executed {ran} tests but the locked oracle declares {declared}; \
+             the oracle commands do not cover the whole project (workspace members, ignored or feature-gated tests)\n"
+        ));
+    }
     Ok(TestOutcome {
         ok: ok && complete,
         output: all,
@@ -170,6 +242,7 @@ pub fn run_tests(
         diags,
         failed_tests,
         skipped: false,
+        shortfall,
     })
 }
 
@@ -345,6 +418,12 @@ pub fn run_native_gates(ctx: &GateCtx, rep: &mut GateReport) -> Result<()> {
         return Ok(());
     };
     let (build_cmds, test_cmds) = default_commands(ctx.bundle);
+    if !ctx.skipped("3") || !ctx.skipped("4") {
+        if let Some(failed) = run_prefetch(ctx, backend)? {
+            rep.build = Some(failed);
+            return Ok(());
+        }
+    }
     if !ctx.skipped("3") {
         rep.build = Some(run_build(
             backend,

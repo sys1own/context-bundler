@@ -102,6 +102,29 @@ async fn container_parity_and_direct_scaffold_compile_from_dir_index_and_zip() {
     assert_eq!(&p_zip.bundle.header.bundle_root_blake3, root);
     assert_eq!(p_zip.layout, IrLayout::Sharded);
 
+    // The oracle files travel once: inline in the single-file IR, in the sidecar when it is embedded.
+    assert!(
+        std::fs::read_to_string(&single)
+            .unwrap()
+            .contains("@@end testfile"),
+        "the single-file IR carries the oracle inline"
+    );
+    let mut stack = vec![sharded.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(t) = std::fs::read_to_string(&path) {
+                assert!(
+                    !t.contains("@@end testfile"),
+                    "{} duplicates the sidecar oracle",
+                    path.display()
+                );
+            }
+        }
+    }
+
     // Direct compile --scaffold-only + verify --static-only from sharded dir, index.cbir.toml, and .cbir.zip
     let out_dir = work.path().join("out_dir");
     let out_idx = work.path().join("out_idx");

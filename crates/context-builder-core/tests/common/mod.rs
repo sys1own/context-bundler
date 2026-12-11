@@ -184,6 +184,8 @@ pub struct Script {
     pub first_only: Mutex<HashMap<String, String>>,
     /// repair responses additionally patch this (uid, body), used to probe the immutability lock.
     pub repair_extra: Option<(String, String)>,
+    /// uid -> bodies returned on its 1st, 2nd, ... request (synthesis or repair); later requests get the original.
+    pub sequence: Mutex<HashMap<String, Vec<String>>>,
 }
 
 pub struct MockLlm {
@@ -264,6 +266,11 @@ impl Respond for MockLlm {
                     body = b;
                 }
             }
+            if let Some(seq) = self.script.sequence.lock().unwrap().get_mut(uid) {
+                if !seq.is_empty() {
+                    body = seq.remove(0);
+                }
+            }
             units.push(serde_json::json!({"uid": uid, "body_code": body}));
         }
         if is_repair {
@@ -333,3 +340,134 @@ pub fn uids_by_symbol(ir: &Path) -> HashMap<String, String> {
 }
 
 pub fn _unused(_: HashSet<()>) {}
+
+/// A two-extra-crate Cargo workspace shaped like a real multi-crate project: a root package that depends on one
+/// member only (so a bare `cargo test` never runs the others), a leaf crate and an audit crate whose first module
+/// starts with an inner doc comment, a `use` of the leaf crate, an enum, an `impl` with constants and several
+/// function bodies. `audit_all` is the first synthesized unit of the first module, exactly the position that used
+/// to receive the blame for every unattributable failure.
+pub fn write_workspace(root: &Path) {
+    let w = |rel: &str, text: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    w(
+        "Cargo.toml",
+        "[package]\nname = \"ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[dependencies]\n\n[dev-dependencies]\nws-leaf = { path = \"crates/leaf\" }\n\n[workspace]\nresolver = \"2\"\nmembers = [\"crates/leaf\", \"crates/audit\"]\n",
+    );
+    w(
+        "src/lib.rs",
+        "pub fn root_marker() -> u32 {\n    7\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn marker_is_seven() {\n        assert_eq!(super::root_marker(), 7);\n    }\n}\n",
+    );
+    w(
+        "crates/leaf/Cargo.toml",
+        "[package]\nname = \"ws-leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    w(
+        "crates/leaf/src/lib.rs",
+        "pub fn double_checked(x: i32) -> Option<i32> {\n    let mut acc = x;\n    if acc > 1_000_000 {\n        return None;\n    }\n    acc = acc.checked_mul(2)?;\n    if acc < -1_000_000 {\n        return None;\n    }\n    Some(acc)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn doubles() {\n        assert_eq!(double_checked(4), Some(8));\n    }\n\n    #[test]\n    fn rejects_large() {\n        assert_eq!(double_checked(2_000_000), None);\n    }\n}\n",
+    );
+    w(
+        "crates/audit/Cargo.toml",
+        "[package]\nname = \"ws-audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nws-leaf = { path = \"../leaf\" }\n",
+    );
+    w("crates/audit/src/lib.rs", "pub mod gates;\n");
+    w(
+        "crates/audit/src/gates.rs",
+        r#"//! Audit gates over a telemetry value.
+//! Crate: crates/audit
+
+use ws_leaf::double_checked;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Status {
+    Passed,
+    Failed { value: i32, threshold: i32 },
+}
+
+pub struct Matrix;
+
+impl Matrix {
+    pub const LOW: i32 = 10;
+    pub const HIGH: i32 = 1000;
+
+    pub fn audit_all(d: i32) -> [Status; 3] {
+        let first = Self::gate_low(d);
+        let second = Self::gate_high(d);
+        let third = Self::gate_double(d);
+        let mut out = [Status::Passed; 3];
+        out[0] = first;
+        out[1] = second;
+        out[2] = third;
+        out
+    }
+
+    pub fn gate_low(d: i32) -> Status {
+        let value = d.abs();
+        let mut margin = value - Self::LOW;
+        if margin < 0 {
+            margin = -margin;
+        }
+        let tolerance = Self::LOW / 4;
+        if value >= Self::LOW && margin >= 0 {
+            return Status::Passed;
+        }
+        if margin <= tolerance && value > 0 {
+            return Status::Failed { value, threshold: Self::LOW };
+        }
+        let threshold = Self::LOW;
+        Status::Failed { value, threshold }
+    }
+
+    pub fn gate_high(d: i32) -> Status {
+        let value = d.abs();
+        let mut margin = Self::HIGH - value;
+        if margin < 0 {
+            margin = -margin;
+        }
+        let tolerance = Self::HIGH / 4;
+        if value <= Self::HIGH && margin >= 0 {
+            return Status::Passed;
+        }
+        if margin <= tolerance && value > 0 {
+            return Status::Failed { value, threshold: Self::HIGH };
+        }
+        let threshold = Self::HIGH;
+        Status::Failed { value, threshold }
+    }
+
+    pub fn gate_double(d: i32) -> Status {
+        let doubled = double_checked(d);
+        let floor = Self::LOW;
+        let ceiling = Self::HIGH;
+        match doubled {
+            Some(v) if v >= floor && v <= ceiling * 2 => Status::Passed,
+            Some(v) if v < floor => Status::Failed { value: v, threshold: floor },
+            Some(v) => Status::Failed { value: v, threshold: ceiling },
+            None => Status::Failed { value: d, threshold: ceiling },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_gate() {
+        assert_eq!(Matrix::gate_low(50), Status::Passed);
+        assert_eq!(Matrix::gate_low(3), Status::Failed { value: 3, threshold: 10 });
+    }
+
+    #[test]
+    fn high_gate_and_double() {
+        assert_eq!(Matrix::gate_high(50), Status::Passed);
+        assert_eq!(Matrix::gate_double(20), Status::Passed);
+        assert_eq!(Matrix::audit_all(50)[0], Status::Passed);
+    }
+}
+"#,
+    );
+    w(".gitignore", "target/\n");
+}

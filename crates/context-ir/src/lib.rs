@@ -19,7 +19,9 @@ pub mod schema;
 pub mod validate;
 
 pub use certificate::{BuildCertificate, BuildTelemetry, GateVerdict, GateVerdicts, RtceMetrics};
-pub use emit::{EmittedLayout, ShardedBundle, emit_auto, emit_sharded, emit_single};
+pub use emit::{
+    EmittedLayout, ShardedBundle, emit_auto, emit_sharded, emit_single, without_inline_oracle,
+};
 pub use error::{CbirError, CryptoError};
 pub use hash::{
     blu_body_spec_hash, bundle_root_hash, bytes_blake3_0x01, contract_ledger_hash, iface_hash,

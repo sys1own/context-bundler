@@ -218,3 +218,195 @@ pub fn count_oracle_assertions(b: &CbirBundle) -> u32 {
         .map(|f| re.find_iter(&f.content).count() as u32)
         .sum()
 }
+
+/// An environment or toolchain problem that no function-body repair can fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolFault {
+    /// `dependency_resolution`, `python_interpreter`, `linker`, `missing_tool`, `manifest`, `timeout`.
+    pub kind: &'static str,
+    /// The output line that identified the fault.
+    pub evidence: String,
+    /// What the operator can do about it.
+    pub hint: &'static str,
+}
+
+impl ToolFault {
+    pub fn describe(&self) -> String {
+        format!("{}: {} ({})", self.kind, self.evidence.trim(), self.hint)
+    }
+}
+
+static FAULT_RULES: LazyLock<Vec<(Regex, &'static str, &'static str)>> = LazyLock::new(|| {
+    let r = |p: &str| Regex::new(p).unwrap();
+    vec![
+        (
+            r(
+                r"(?im)^.*(attempting to make an HTTP request, but --offline was specified|no matching package named|failed to download|failed to get `[^`]+` as a dependency|failed to load source for dependency|Unable to update registry|failed to fetch into|couldn't resolve host|could not resolve host|network failure seems to have happened|dial tcp .*lookup|ENOTFOUND|getaddrinfo|cannot find module providing package|no required module provides package).*$",
+            ),
+            "dependency_resolution",
+            "dependencies could not be resolved or downloaded; run with network access for the dependency prefetch, supply the lockfile via an embedded or --base baseline, or pre-populate the package cache",
+        ),
+        (
+            r(
+                r"(?im)^.*(no python interpreter found|could not find any interpreter|pyo3-build-config.*(python|interpreter)|Python was not found|python3?: command not found|No module named pytest).*$",
+            ),
+            "python_interpreter",
+            "a Python interpreter (and pytest where the oracle uses it) must be installed in the sandbox",
+        ),
+        (
+            r(
+                r#"(?im)^.*(linker `[^`]+` not found|error: linking with|ld: cannot find -l|cannot find -l\w+|LINK : fatal error|undefined reference to `?_?Py|unresolved external symbol __imp_Py|lld: error: undefined symbol: Py).*$"#,
+            ),
+            "linker",
+            "a system linker or native library is missing or a PyO3 extension-module crate is being linked into a test binary; exclude it from tests or install the toolchain",
+        ),
+        (
+            r(
+                r"(?im)^.*(could not find `Cargo\.toml`|failed to parse manifest|failed to load manifest|failed to read `[^`]*Cargo\.toml`|error: no such command|package ID specification .* did not match|no Go files|cannot find package|npm ERR! (?:missing script|code ENOENT)).*$",
+            ),
+            "manifest",
+            "the workspace manifest or the oracle command does not match the rebuilt tree",
+        ),
+        (
+            r(
+                r"(?im)^.*(failed to spawn|program not found|is not recognized as an internal or external command|command not found|No such file or directory \(os error 2\)).*$",
+            ),
+            "missing_tool",
+            "a required build tool is not installed or not on the sandbox PATH",
+        ),
+        (
+            r(r"(?im)^.*\[timed out after \d+s\].*$"),
+            "timeout",
+            "the native command exceeded the gate timeout; raise it or pre-build dependencies",
+        ),
+    ]
+});
+
+/// Classify toolchain output as an environment fault. Source-level diagnostics (`error[E....]` with a span) always
+/// take precedence at the call site; this only recognizes the failures that carry no source location.
+pub fn classify_fault(output: &str) -> Option<ToolFault> {
+    for (re, kind, hint) in FAULT_RULES.iter() {
+        if let Some(m) = re.find(output) {
+            return Some(ToolFault {
+                kind,
+                evidence: m.as_str().trim().chars().take(240).collect(),
+                hint,
+            });
+        }
+    }
+    None
+}
+
+static RS_ERR_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:error|warning: unused)(?:\[[A-Z0-9]+\])?: ").unwrap());
+static GENERIC_ERR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^[^\s].*:\d+(?::\d+)?[:,)]? (?:fatal )?error").unwrap());
+
+/// Concise top diagnostics of a failing native run: each item is one error block of at most six lines. At most
+/// `max_items` items and `max_lines` lines in total are returned, so a failure never dumps a raw log.
+pub fn summarize_failure(output: &str, max_items: usize, max_lines: usize) -> Vec<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut items: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let l = lines[i];
+        let skip_head = l.starts_with("error: aborting due to")
+            || l.starts_with("error: could not compile")
+            || l.starts_with("error: test failed")
+            || l.starts_with("error: build failed")
+            || l.starts_with("error: failed to run custom build");
+        if RS_ERR_HEAD.is_match(l) && !skip_head {
+            let mut block = vec![l.trim_end().to_owned()];
+            let mut j = i + 1;
+            while j < lines.len() && block.len() < 6 && !lines[j].trim().is_empty() {
+                block.push(lines[j].trim_end().to_owned());
+                j += 1;
+            }
+            items.push(block.join("\n"));
+            i = j;
+            continue;
+        }
+        if l.contains("panicked at ") {
+            let mut block = vec![l.trim().to_owned()];
+            if let Some(n) = lines.get(i + 1) {
+                if !n.trim().is_empty() {
+                    block.push(n.trim().to_owned());
+                }
+            }
+            items.push(block.join("\n"));
+        } else if (l.starts_with("test ") && l.ends_with("FAILED"))
+            || l.starts_with("FAILED ")
+            || l.starts_with("--- FAIL")
+            || GENERIC_ERR.is_match(l)
+            || TSC_LINE.is_match(l)
+        {
+            items.push(l.trim().to_owned());
+        } else if l.starts_with("Traceback") {
+            // python: report the final exception line of the traceback
+            let mut j = i + 1;
+            let mut last = l.trim().to_owned();
+            while j < lines.len() && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                j += 1;
+            }
+            if let Some(e) = lines.get(j) {
+                last = format!("{last}\n{}", e.trim());
+            }
+            items.push(last);
+        }
+        i += 1;
+    }
+    if items.is_empty() {
+        // no recognizable block: the last non-empty lines are the most informative
+        let tail: Vec<&str> = lines
+            .iter()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .take(8)
+            .copied()
+            .collect();
+        if !tail.is_empty() {
+            items.push(
+                tail.into_iter()
+                    .rev()
+                    .map(|l| l.trim_end().to_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|x| seen.insert(x.clone()));
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for it in items.into_iter().take(max_items) {
+        let n = it.lines().count();
+        if used + n > max_lines && !out.is_empty() {
+            break;
+        }
+        used += n;
+        out.push(it);
+    }
+    out
+}
+
+static TSC_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[^\s(][^(\n]*\(\d+,\d+\): error TS\d+").unwrap());
+
+/// Source excerpt of `text` around 1-based `line` (`radius` lines on each side), with line numbers.
+pub fn source_excerpt(text: &str, line: u32, radius: u32) -> String {
+    let lo = line.saturating_sub(radius).max(1);
+    let hi = line + radius;
+    text.lines()
+        .enumerate()
+        .filter(|(i, _)| {
+            let n = *i as u32 + 1;
+            n >= lo && n <= hi
+        })
+        .map(|(i, l)| {
+            let n = i as u32 + 1;
+            let mark = if n == line { ">" } else { " " };
+            format!("{mark}{n:>5} | {l}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

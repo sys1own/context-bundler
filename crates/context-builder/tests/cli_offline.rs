@@ -225,3 +225,60 @@ fn mcp_server_speaks_ndjson_keeps_stdout_clean_and_enforces_the_optimistic_lock(
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn exit_4_prints_a_structured_failure_report_and_writes_failure_json_with_cert_out() {
+    let d = tempfile::tempdir().unwrap();
+    let ir = tiny_ir(d.path());
+    let out = d.path().join("out");
+    let o = bin()
+        .args([
+            "compile",
+            ir.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--scaffold-only",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // the manifest has no source target: the native build gate fails for a reason no function body controls
+    let cert = d.path().join("cert").join("failure.json");
+    let o = bin()
+        .env("CBIR_NO_PREFETCH", "1")
+        .args([
+            "verify",
+            ir.to_str().unwrap(),
+            "--target",
+            out.to_str().unwrap(),
+            "--sandbox",
+            "none",
+            "--allow-host-exec",
+            "--cert-out",
+            cert.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(4), "{stderr}");
+    assert!(stderr.starts_with("error: verification failed"), "{stderr}");
+    for needle in ["gate:", "reason:", "spend:", "llm_calls=0", "cost_usd="] {
+        assert!(
+            stderr.contains(needle),
+            "stderr is missing `{needle}`:\n{stderr}"
+        );
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cert).expect("failure JSON written"))
+            .unwrap();
+    assert_eq!(doc["schema_version"], "cbir.failure.v1");
+    assert_eq!(doc["passed"], false);
+    assert!(doc["gate"].as_str().unwrap().starts_with("Gate"), "{doc}");
+    assert!(doc["reason"].as_str().is_some());
+    assert_eq!(doc["spend"]["llm_calls"], 0);
+}

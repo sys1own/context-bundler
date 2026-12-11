@@ -19,7 +19,7 @@ use context_bundler_core::llm::providers::{ProviderKind, build_provider};
     name = "context-builder",
     version,
     about = "Compile a sealed cbir.v1 Intermediate Representation back into a verified native repository",
-    after_help = "EXIT CODES:\n  0  success, all requested gates passed\n  2  drift or stale state (stale baseline, stale lockfile)\n  3  validation or security refusal (invalid IR, oracle lock violation, outbound leak, sandbox unavailable, missing credentials)\n  4  verification failed (compiler, tests or gates, repair budget exhausted)\n  5  runtime or I/O error\n  6  cost cap exceeded (stage and checkpoint kept; resume with --resume <RUN_ID>)\n  7  interrupted (stage and checkpoint kept; resume with --resume <RUN_ID>)"
+    after_help = "EXIT CODES:\n  0  success, all requested gates passed\n  2  drift or stale state (stale baseline, stale lockfile)\n  3  validation or security refusal (invalid IR, oracle lock violation, outbound leak, sandbox unavailable, missing credentials)\n  4  verification failed (compiler, tests or gates, repair budget exhausted); a structured failure report is printed and, with --cert-out, written as cbir.failure.v1 JSON\n  5  runtime or I/O error\n  6  cost cap exceeded (stage and checkpoint kept; resume with --resume <RUN_ID>)\n  7  interrupted (stage and checkpoint kept; resume with --resume <RUN_ID>)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -289,6 +289,10 @@ async fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             eprintln!("error: {e}");
+            // Exit 4 is never a bare unit id: gate, reason, unit(s), attempts, diagnostics and spend follow
+            if let BuilderError::GateFailure(r) = &e {
+                eprint!("{}", r.render());
+            }
             ExitCode::from(e.exit_code() as u8)
         }
     }

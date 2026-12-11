@@ -9,6 +9,7 @@ pub mod assemble;
 pub mod compile;
 pub mod diff;
 pub mod error;
+pub mod failure;
 pub mod gates;
 pub mod mcp;
 pub mod repair;

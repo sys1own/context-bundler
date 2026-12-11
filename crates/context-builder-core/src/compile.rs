@@ -18,12 +18,14 @@ use context_ir::{
 
 use crate::assemble::{OutFile, append_fragments, render_module, render_workspace};
 use crate::error::{BuilderError, Result};
-use crate::repair::{
-    ImmutabilityLockGuard, RepairFsm, RepairOutcome, fingerprint_0x0d, map_candidates,
+use crate::failure::{
+    AttemptRecord, FailedUnit, FailureReport, MAX_DIAGNOSTIC_LINES, MAX_DIAGNOSTICS, SpendSummary,
 };
+use crate::repair::{ImmutabilityLockGuard, RepairFsm, RepairOutcome, attribute, fingerprint_0x0d};
 use crate::sandbox::{Backend, SandboxMode, resolve_backend};
 use crate::stage1::{Stage1Report, stage1, stale_lock_entries};
 use crate::synth::*;
+use crate::toolchain::{Diagnostic, classify_fault, source_excerpt, summarize_failure};
 use crate::verify::*;
 use crate::workspace::{BaseSource, StagedWorkspace, read_tree, tree_merkle};
 
@@ -374,17 +376,53 @@ impl Ctx<'_> {
     }
 }
 
+/// Removes a temporary file when dropped.
+struct TempBase(Option<PathBuf>);
+
+impl Drop for TempBase {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Write a `cbir.failure.v1` document (and its Markdown twin) for `--cert-out`.
+pub fn write_failure_report(path: &Path, report: &FailureReport) {
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(path, report.to_json());
+    let _ = std::fs::write(path.with_extension("md"), report.to_markdown());
+}
+
 /// Mode 1 / Mode 3 compilation.
 pub async fn compile(opts: CompileOptions) -> Result<CompileOutcome> {
     let t0 = Instant::now();
     let mut pkg = load_package(&opts.ir)?;
     attach_and_verify_oracle_from_package(&mut pkg, opts.oracle.as_deref())?;
+    // lockfiles and binary assets come from `--base`, else from the package's own baseline (a sidecar next to the
+    // IR or the `base.cbir-base` embedded by `pack-ir --embed-base`)
+    let package_base = pkg.base_path.take();
+    let embedded_base = pkg.embedded_base.take();
     let mut bundle = pkg.bundle;
     context_ir::seal_bundle(&mut bundle);
     let s1 = stage1(&bundle)?;
-    let base = match &opts.base {
-        Some(p) => Some(BaseSource::open(p)?),
-        None => None,
+    let mut _temp_base = TempBase(None);
+    let base = match (&opts.base, package_base, embedded_base) {
+        (Some(p), _, _) => Some(BaseSource::open(p)?),
+        (None, Some(p), _) => Some(BaseSource::open(&p)?),
+        (None, None, Some(bytes)) => {
+            let tmp = std::env::temp_dir().join(format!(
+                "cbir-compile-base-{}-{}.cbir-base",
+                std::process::id(),
+                t0.elapsed().as_nanos()
+            ));
+            std::fs::write(&tmp, bytes)?;
+            _temp_base = TempBase(Some(tmp.clone()));
+            Some(BaseSource::open(&tmp)?)
+        }
+        (None, None, None) => None,
     };
     let mut warnings = s1.warnings.clone();
     if let Some(b) = &base {
@@ -479,12 +517,56 @@ pub async fn compile(opts: CompileOptions) -> Result<CompileOutcome> {
                 warnings,
             })
         }
-        Err(e) => {
-            match &e {
+        Err(mut e) => {
+            let keep = match &e {
+                // keep the stage and checkpoint so `--resume <RUN_ID>` re-uses completed modules
                 BuilderError::CostCapExceeded { .. } | BuilderError::InterruptedCheckpointed(_) => {
-                    // keep the stage and checkpoint so `--resume <RUN_ID>` re-uses completed modules
+                    true
                 }
-                _ => ws.abort(),
+                // a verification failure also keeps the stage: it is the evidence, and holds the checkpoint
+                BuilderError::GateFailure(_) | BuilderError::VerificationFailed(_) => {
+                    !opts.scaffold_only
+                }
+                _ => false,
+            };
+            if keep {
+                for d in crate::workspace::ARTIFACT_DIRS
+                    .iter()
+                    .filter(|d| **d != ".cbir-run")
+                {
+                    let _ = std::fs::remove_dir_all(ws.stage_dir.join(d));
+                }
+            }
+            if let BuilderError::GateFailure(r) = &mut e {
+                r.run_id = run_id.clone();
+                if keep {
+                    r.stage_dir = Some(ws.stage_dir.display().to_string());
+                    r.resume_run_id = Some(run_id.clone());
+                }
+            }
+            if let (Some(path), Some(mut rep)) = (&opts.cert_out, e.failure_report()) {
+                if rep.run_id.is_empty() {
+                    rep.run_id = run_id.clone();
+                }
+                if rep.mode.is_empty() {
+                    rep.mode = if opts.scaffold_only {
+                        "mode3_scaffold"
+                    } else {
+                        "mode1_compile"
+                    }
+                    .to_owned();
+                }
+                if rep.input_bundle_root_0c.is_empty() {
+                    rep.input_bundle_root_0c = bundle.header.bundle_root_blake3.clone();
+                }
+                if keep && rep.stage_dir.is_none() {
+                    rep.stage_dir = Some(ws.stage_dir.display().to_string());
+                    rep.resume_run_id = Some(run_id.clone());
+                }
+                write_failure_report(path, &rep);
+            }
+            if !keep {
+                ws.abort();
             }
             Err(e)
         }
@@ -684,6 +766,13 @@ async fn compile_inner(
             max_rounds,
             scaffold_only: opts.scaffold_only,
             repairable: None,
+            waves: &s1.waves.waves,
+            mode: if opts.scaffold_only {
+                "mode3_scaffold"
+            } else {
+                "mode1_compile"
+            },
+            run_id,
         };
         let cell = std::cell::RefCell::new(&mut ctx);
         gate_repair_loop(
@@ -775,17 +864,22 @@ async fn compile_inner(
     Ok((cert, report))
 }
 
-fn truncate_evidence(s: &str, max: usize) -> String {
+/// Head and tail of a long toolchain log: cargo prints errors first and test failures last.
+fn condense_evidence(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
     }
-    let cut = s
-        .char_indices()
-        .map(|(i, _)| i)
-        .take_while(|i| *i <= max)
-        .last()
-        .unwrap_or(0);
-    format!("{}\n...[truncated]", &s[..cut])
+    let head = max / 3;
+    let tail = max - head;
+    let mut h = head;
+    while h > 0 && !s.is_char_boundary(h) {
+        h -= 1;
+    }
+    let mut t = s.len().saturating_sub(tail);
+    while t < s.len() && !s.is_char_boundary(t) {
+        t += 1;
+    }
+    format!("{}\n...[{} bytes omitted]...\n{}", &s[..h], t - h, &s[t..])
 }
 
 /// `verify`: Gates 1-5 on an existing workspace, zero LLM. The workspace is copied to scratch first so the
@@ -904,18 +998,26 @@ pub fn verify(opts: &VerifyOptions) -> Result<(BuildCertificate, GateReport)> {
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     let (cert, rep) = run?;
-    if let Some(p) = &opts.cert_out {
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+    let mut base_report = FailureReport::new("gate_failed", "", "");
+    base_report.mode = "verify".to_owned();
+    base_report.input_bundle_root_0c = bundle.header.bundle_root_blake3.clone();
+    base_report.sandbox_backend = cert.telemetry.sandbox_backend.clone();
+    let fail_doc = |r: &FailureReport| {
+        if let Some(p) = &opts.cert_out {
+            write_failure_report(p, r);
         }
-        std::fs::write(p, cert.to_json())?;
-        std::fs::write(p.with_extension("md"), cert.to_markdown())?;
-    }
+    };
     if !rep.leaks.is_empty() {
+        let mut r = base_report;
+        r.reason = "outbound_leak".to_owned();
+        r.gate = "Gate 5".to_owned();
+        r.message = rep.leaks.join("; ");
+        r.diagnostics = rep.leaks.iter().take(MAX_DIAGNOSTICS).cloned().collect();
+        fail_doc(&r);
         return Err(BuilderError::OutboundLeakDetected(rep.leaks.join("; ")));
     }
     if !rep.gate1.passed() || !rep.gate2.passed() {
-        return Err(BuilderError::DriftOrStale(format!(
+        let msg = format!(
             "RTCE drift: interface_parity={:.3} boundary_recall={:.3}; {}",
             rep.gate1.parity(),
             rep.gate2.recall(),
@@ -926,12 +1028,89 @@ pub fn verify(opts: &VerifyOptions) -> Result<(BuildCertificate, GateReport)> {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("; ")
-        )));
+        );
+        let mut r = base_report;
+        r.gate = if rep.gate1.passed() {
+            "Gate 2"
+        } else {
+            "Gate 1"
+        }
+        .to_owned();
+        r.message = msg.clone();
+        r.diagnostics = rep
+            .gate1
+            .violations
+            .iter()
+            .chain(rep.gate2.missing.iter())
+            .take(MAX_DIAGNOSTICS)
+            .cloned()
+            .collect();
+        fail_doc(&r);
+        return Err(BuilderError::DriftOrStale(msg));
     }
-    if rep.build.as_ref().is_some_and(|b| !b.ok) || rep.tests.as_ref().is_some_and(|t| !t.ok) {
-        return Err(BuilderError::VerificationFailed(
-            "native build or oracle tests failed".to_owned(),
-        ));
+    let native_fail = rep
+        .build
+        .as_ref()
+        .filter(|b| !b.ok)
+        .map(|b| ("Gate 3", b.output.clone(), b.diags.clone(), vec![], false))
+        .or_else(|| {
+            rep.tests.as_ref().filter(|t| !t.ok).map(|t| {
+                (
+                    "Gate 4",
+                    t.output.clone(),
+                    t.diags.clone(),
+                    t.failed_tests.clone(),
+                    t.shortfall.is_some(),
+                )
+            })
+        });
+    if let Some((gate, evidence, diags, failed_tests, shortfall)) = native_fail {
+        let top = summarize_failure(&evidence, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_LINES);
+        let texts = module_texts(&bundle, &tree);
+        let att = attribute(&bundle, &diags, &failed_tests, &texts);
+        let fault = classify_fault(&evidence);
+        let mut r = base_report;
+        r.gate = gate.to_owned();
+        r.diagnostics = top;
+        for (mi, uids) in &att.cands {
+            for u in uids {
+                if r.units.len() < 5 {
+                    let m = &bundle.modules[*mi];
+                    r.units.push(FailedUnit {
+                        unit_id: u.clone(),
+                        module_path: m.rel_path.clone(),
+                        symbol_name: m
+                            .units
+                            .iter()
+                            .find(|x| &x.uid().0 == u)
+                            .map(|x| context_ir::qualname_of(x.symbol()).to_owned())
+                            .unwrap_or_default(),
+                        wave: None,
+                    });
+                }
+            }
+        }
+        if shortfall {
+            r.reason = "oracle_incomplete".to_owned();
+            r.message = "the oracle commands executed fewer tests than the locked oracle declares"
+                .to_owned();
+            r.units.clear();
+        } else if att.cands.is_empty() && fault.is_some() {
+            r.reason = "toolchain_failure".to_owned();
+            r.toolchain_fault = fault.map(|f| f.describe());
+            r.message = format!("{gate} failed in the native toolchain");
+        } else {
+            r.message = format!("{gate} failed: native build or oracle tests failed");
+        }
+        fail_doc(&r);
+        return Err(BuilderError::GateFailure(Box::new(r)));
+    }
+    if let Some(p) = &opts.cert_out {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(p, cert.to_json())?;
+        std::fs::write(p.with_extension("md"), cert.to_markdown())?;
     }
     Ok((cert, rep))
 }
@@ -952,10 +1131,113 @@ pub(crate) struct LoopParams<'a> {
     pub scaffold_only: bool,
     /// When set, only these BLU uids may be patched by the repair model (Mode 2 dirty set).
     pub repairable: Option<&'a HashSet<String>>,
+    /// Kahn waves (module indices per wave), for failure reports; empty when unknown.
+    pub waves: &'a [Vec<usize>],
+    /// `mode1_compile`, `mode2_apply`, `mode3_scaffold`.
+    pub mode: &'a str,
+    pub run_id: &'a str,
+}
+
+fn wave_of(waves: &[Vec<usize>], mi: usize) -> Option<usize> {
+    waves.iter().position(|w| w.contains(&mi))
+}
+
+fn failed_unit(bundle: &CbirBundle, waves: &[Vec<usize>], mi: usize, uid: &str) -> FailedUnit {
+    let m = &bundle.modules[mi];
+    FailedUnit {
+        unit_id: uid.to_owned(),
+        module_path: m.rel_path.clone(),
+        symbol_name: m
+            .units
+            .iter()
+            .find(|u| u.uid().0 == uid)
+            .map(|u| context_ir::qualname_of(u.symbol()).to_owned())
+            .unwrap_or_default(),
+        wave: wave_of(waves, mi),
+    }
+}
+
+/// Failing units for a report: up to five, `first` (the unit that tripped a cap) leading.
+fn failed_units(
+    p: &LoopParams<'_>,
+    cands: &BTreeMap<usize, Vec<String>>,
+    first: Option<&(String, String)>,
+) -> Vec<FailedUnit> {
+    let mut out: Vec<FailedUnit> = Vec::new();
+    if let Some((path, uid)) = first {
+        if let Some(mi) = p.bundle.modules.iter().position(|m| &m.rel_path == path) {
+            out.push(failed_unit(p.bundle, p.waves, mi, uid));
+        }
+    }
+    for (mi, uids) in cands {
+        for u in uids {
+            if out.len() >= 5 {
+                return out;
+            }
+            if !out.iter().any(|x| &x.unit_id == u) {
+                out.push(failed_unit(p.bundle, p.waves, *mi, u));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gate_failure(
+    p: &LoopParams<'_>,
+    reason: &str,
+    gate: &str,
+    message: String,
+    units: Vec<FailedUnit>,
+    attempts: &[AttemptRecord],
+    diagnostics: Vec<String>,
+    fault: Option<String>,
+) -> BuilderError {
+    let mut r = FailureReport::new(reason, gate, message);
+    r.mode = p.mode.to_owned();
+    r.run_id = p.run_id.to_owned();
+    r.units = units;
+    r.attempts = attempts.to_vec();
+    r.diagnostics = diagnostics;
+    r.toolchain_fault = fault;
+    r.sandbox_backend = p
+        .backend
+        .map(|b| b.name())
+        .unwrap_or_else(|| "none".to_owned());
+    r.input_bundle_root_0c = p.bundle.header.bundle_root_blake3.clone();
+    if let Some(e) = p.engine {
+        let s = e.governor.snapshot().await;
+        r.spend = SpendSummary {
+            llm_calls: s.calls,
+            prompt_tokens: s.prompt_tokens,
+            cached_tokens: s.cached_tokens,
+            completion_tokens: s.completion_tokens,
+            cost_usd: (s.spent * 1e6).round() / 1e6,
+        };
+    }
+    BuilderError::GateFailure(Box::new(r))
+}
+
+struct LoopFailure {
+    gate: &'static str,
+    evidence: String,
+    diags: Vec<Diagnostic>,
+    failed_tests: Vec<String>,
+    /// Every command succeeded but fewer tests ran than the locked oracle declares.
+    shortfall: bool,
+}
+
+fn first_line(s: &str) -> String {
+    let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    l.chars().take(200).collect()
 }
 
 /// Gates 1-5 with the bounded surgical repair FSM. `current` returns the present bodies of a module's BLUs and
 /// `patch` applies validated bodies to the staged tree.
+///
+/// A failure that no function body can have caused (dependency resolution, an oracle command that covers too little
+/// of the project, a diagnostic in a manifest) is reported at once with its gate and cause; the model is never asked
+/// to "repair" units chosen at random, and every terminal failure is a structured [`FailureReport`].
 pub(crate) async fn gate_repair_loop(
     p: &LoopParams<'_>,
     current: &mut dyn FnMut(usize) -> BTreeMap<String, String>,
@@ -966,6 +1248,9 @@ pub(crate) async fn gate_repair_loop(
     let mut fsm = RepairFsm::new();
     let guard = ImmutabilityLockGuard::new(bundle);
     let mut rounds = 0u32;
+    let mut attempts: Vec<AttemptRecord> = Vec::new();
+    let mut history: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rejections: BTreeMap<usize, String> = BTreeMap::new();
     loop {
         let generated: Option<Vec<String>> = p.repairable.map(|only| {
             let mut v = Vec::new();
@@ -993,10 +1278,10 @@ pub(crate) async fn gate_repair_loop(
         if !rep.leaks.is_empty() {
             return Err(BuilderError::OutboundLeakDetected(rep.leaks.join("; ")));
         }
-        let mut failure: Option<(String, Vec<crate::toolchain::Diagnostic>, Vec<String>)> = None;
+        let mut failure: Option<LoopFailure> = None;
         if !rep.gate1.passed() {
             let ev = rep.gate1.violations.join("\n");
-            let diags: Vec<crate::toolchain::Diagnostic> = bundle
+            let diags: Vec<Diagnostic> = bundle
                 .modules
                 .iter()
                 .filter(|m| {
@@ -1005,63 +1290,171 @@ pub(crate) async fn gate_repair_loop(
                         .iter()
                         .any(|v| v.starts_with(&m.rel_path))
                 })
-                .map(|m| crate::toolchain::Diagnostic {
+                .map(|m| Diagnostic {
                     file: m.rel_path.clone(),
                     line: 0,
                     message: "interface or syntax drift".to_owned(),
                 })
                 .collect();
-            failure = Some((ev, diags, vec![]));
+            failure = Some(LoopFailure {
+                gate: "Gate 1",
+                evidence: ev,
+                diags,
+                failed_tests: vec![],
+                shortfall: false,
+            });
         } else if !rep.gate2.passed() {
-            return Err(BuilderError::VerificationFailed(format!(
-                "Gate 2 boundary recall {:.3}: missing endpoints {}",
-                rep.gate2.recall(),
-                rep.gate2.missing.join(", ")
-            )));
+            let missing: Vec<String> = rep
+                .gate2
+                .missing
+                .iter()
+                .take(MAX_DIAGNOSTICS)
+                .cloned()
+                .collect();
+            return Err(gate_failure(
+                p,
+                "gate_failed",
+                "Gate 2",
+                format!(
+                    "boundary recall {:.3}: missing endpoints {}",
+                    rep.gate2.recall(),
+                    rep.gate2.missing.join(", ")
+                ),
+                vec![],
+                &attempts,
+                missing,
+                None,
+            )
+            .await);
         } else if !p.scaffold_only {
             run_native_gates(&gctx, &mut rep)?;
             if let Some(b) = &rep.build {
                 if !b.ok {
-                    failure = Some((b.output.clone(), b.diags.clone(), vec![]));
+                    failure = Some(LoopFailure {
+                        gate: "Gate 3",
+                        evidence: b.output.clone(),
+                        diags: b.diags.clone(),
+                        failed_tests: vec![],
+                        shortfall: false,
+                    });
                 }
             }
             if failure.is_none() {
                 if let Some(t) = &rep.tests {
                     if !t.ok {
-                        failure = Some((t.output.clone(), t.diags.clone(), t.failed_tests.clone()));
+                        failure = Some(LoopFailure {
+                            gate: "Gate 4",
+                            evidence: t.output.clone(),
+                            diags: t.diags.clone(),
+                            failed_tests: t.failed_tests.clone(),
+                            shortfall: t.shortfall.is_some(),
+                        });
                     }
                 }
             }
         }
-        let Some((evidence, diags, failed_tests)) = failure else {
+        let Some(f) = failure else {
             return Ok((rep, fsm.total_attempts));
         };
-        let Some(engine) = p.engine else {
-            return Err(BuilderError::VerificationFailed(format!(
-                "verification failed without a repair model:\n{}",
-                truncate_evidence(&evidence, 1500)
-            )));
-        };
-        rounds += 1;
-        if rounds > p.max_rounds.max(1) {
-            return Err(BuilderError::VerificationFailed(
-                "repair budget exhausted".to_owned(),
-            ));
-        }
+        let top = summarize_failure(&f.evidence, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_LINES);
         let tree = read_tree(p.stage);
         let texts = module_texts(bundle, &tree);
-        let mut cands = map_candidates(bundle, &diags, &failed_tests, &texts);
+        let att = attribute(bundle, &f.diags, &f.failed_tests, &texts);
+        let fault = classify_fault(&f.evidence);
+
+        // 1. the oracle commands cover less than the oracle declares: no body is at fault
+        if f.shortfall {
+            return Err(gate_failure(
+                p,
+                "oracle_incomplete",
+                f.gate,
+                first_line(
+                    f.evidence
+                        .lines()
+                        .rev()
+                        .find(|l| l.starts_with("oracle fidelity shortfall"))
+                        .unwrap_or("oracle fidelity shortfall"),
+                ),
+                vec![],
+                &attempts,
+                top,
+                None,
+            )
+            .await);
+        }
+        let mut cands = att.cands.clone();
+        let mut filtered_out = false;
         if let Some(only) = p.repairable {
             for v in cands.values_mut() {
                 v.retain(|u| only.contains(u));
             }
+            let before = cands.len();
             cands.retain(|_, v| !v.is_empty());
+            filtered_out = before > 0 && cands.is_empty();
         }
+        // 2. nothing the model controls can have caused it
         if cands.is_empty() {
-            return Err(BuilderError::VerificationFailed(format!(
-                "failure is outside the repairable set:\n{}",
-                truncate_evidence(&evidence, 1500)
-            )));
+            let (reason, msg, fault_desc) = if filtered_out {
+                (
+                    "outside_repairable_set",
+                    "the failure maps to units that Mode 2 may not regenerate".to_owned(),
+                    None,
+                )
+            } else if let Some(ft) = &fault {
+                (
+                    "toolchain_failure",
+                    format!(
+                        "{} failed before any unit could be blamed: {}",
+                        f.gate, ft.kind
+                    ),
+                    Some(ft.describe()),
+                )
+            } else if let Some(d) = att.foreign.first() {
+                (
+                    "unattributed",
+                    format!(
+                        "the diagnostic points at {}:{} ({}), which no synthesized body controls",
+                        d.file, d.line, d.message
+                    ),
+                    None,
+                )
+            } else if let Some((mi, d)) = att.unrepairable.first() {
+                (
+                    "unattributed",
+                    format!(
+                        "the diagnostic at {}:{} ({}) lies in a fixed region (imports, types or verbatim units) and names \
+                         no symbol used by any body of the module",
+                        bundle.modules[*mi].rel_path, d.line, d.message
+                    ),
+                    None,
+                )
+            } else if !f.failed_tests.is_empty() {
+                (
+                    "unattributed",
+                    format!(
+                        "failing tests {} map to no synthesized unit",
+                        f.failed_tests
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    "unattributed",
+                    format!(
+                        "{} failed with no source diagnostic that identifies a unit",
+                        f.gate
+                    ),
+                    None,
+                )
+            };
+            return Err(
+                gate_failure(p, reason, f.gate, msg, vec![], &attempts, top, fault_desc).await,
+            );
         }
         let targets: Vec<(String, String)> = cands
             .iter()
@@ -1075,42 +1468,162 @@ pub(crate) async fn gate_repair_loop(
         for mi in cands.keys() {
             cur_all.extend(current(*mi));
         }
-        let fp = fingerprint_0x0d(&evidence, &all_uids, &cur_all);
-        let err_count = diags.len().max(failed_tests.len()).max(1);
+        let fp = fingerprint_0x0d(&f.evidence, &all_uids, &cur_all);
+        let units_now = failed_units(p, &cands, None);
+        let Some(engine) = p.engine else {
+            return Err(gate_failure(
+                p,
+                "no_repair_model",
+                f.gate,
+                "verification failed and no repair model is configured".to_owned(),
+                units_now,
+                &attempts,
+                top,
+                fault.map(|x| x.describe()),
+            )
+            .await);
+        };
+        rounds += 1;
+        if rounds > p.max_rounds.max(1) {
+            return Err(gate_failure(
+                p,
+                "repair_budget",
+                f.gate,
+                format!(
+                    "the repair round budget of {} was spent",
+                    p.max_rounds.max(1)
+                ),
+                units_now,
+                &attempts,
+                top,
+                fault.map(|x| x.describe()),
+            )
+            .await);
+        }
+        let err_count = f.diags.len().max(f.failed_tests.len()).max(1);
+        let refused =
+            |reason: &str, msg: String, fsm: &RepairFsm, attempts: &mut Vec<AttemptRecord>| {
+                attempts.push(AttemptRecord {
+                    attempt: fsm.total_attempts + 1,
+                    gate: f.gate.to_owned(),
+                    fingerprint_0x0d: fp.clone(),
+                    targets: all_uids.clone(),
+                    diagnostics: top.clone(),
+                    outcome: format!("not repaired: {reason}"),
+                });
+                (reason.to_owned(), msg)
+            };
         match fsm.begin_round(&fp, &targets, err_count) {
             RepairOutcome::Continue => {}
             RepairOutcome::CircuitBrokenDuplicateFingerprint => {
-                return Err(BuilderError::VerificationFailed(
-                    "CircuitBrokenDuplicateFingerprint: the identical failure re-appeared after a repair".to_owned(),
-                ));
+                let (r, m) = refused(
+                    "circuit_breaker",
+                    "the identical failure (same diagnostics, same bodies) re-appeared after a repair".to_owned(),
+                    &fsm,
+                    &mut attempts,
+                );
+                return Err(gate_failure(
+                    p,
+                    &r,
+                    f.gate,
+                    m,
+                    units_now,
+                    &attempts,
+                    top,
+                    fault.map(|x| x.describe()),
+                )
+                .await);
             }
             RepairOutcome::Diverging => {
-                return Err(BuilderError::VerificationFailed(
-                    "repair circuit breaker: error count diverging".to_owned(),
-                ));
+                let (r, m) = refused(
+                    "diverging",
+                    "the error count grew after two consecutive repairs".to_owned(),
+                    &fsm,
+                    &mut attempts,
+                );
+                return Err(gate_failure(
+                    p,
+                    &r,
+                    f.gate,
+                    m,
+                    units_now,
+                    &attempts,
+                    top,
+                    fault.map(|x| x.describe()),
+                )
+                .await);
             }
             RepairOutcome::Exhausted(m) => {
-                return Err(BuilderError::VerificationFailed(format!(
-                    "repair exhausted: {m}"
-                )));
+                let (r, m) = refused("repair_exhausted", m, &fsm, &mut attempts);
+                let units = failed_units(p, &cands, fsm.last_exhausted.as_ref());
+                return Err(gate_failure(
+                    p,
+                    &r,
+                    f.gate,
+                    m,
+                    units,
+                    &attempts,
+                    top,
+                    fault.map(|x| x.describe()),
+                )
+                .await);
             }
         }
         let a = block_a(bundle);
+        let mut outcomes: Vec<String> = Vec::new();
         for (mi, uids) in &cands {
             let m = &bundle.modules[*mi];
-            let user = repair_prompt(
-                bundle,
-                *mi,
-                uids,
-                &current(*mi),
-                &truncate_evidence(&evidence, 6000),
-            );
+            let mut locations: Vec<String> = Vec::new();
+            for d in f
+                .diags
+                .iter()
+                .filter(|d| d.file == m.rel_path)
+                .take(MAX_DIAGNOSTICS)
+            {
+                let ex = texts
+                    .get(&m.rel_path)
+                    .filter(|_| d.line > 0)
+                    .map(|t| source_excerpt(t, d.line, 3))
+                    .unwrap_or_default();
+                locations.push(format!("{}:{} {}\n{}", d.file, d.line, d.message, ex));
+            }
+            let outside_body = att.outside_body.iter().any(|(i, _)| i == mi);
+            let mut hist: Vec<String> = Vec::new();
+            for u in uids {
+                for h in history.get(u).into_iter().flatten() {
+                    if !hist.contains(h) {
+                        hist.push(h.clone());
+                    }
+                }
+            }
+            if let Some(r) = rejections.remove(mi) {
+                hist.push(format!("- your previous response was not usable: {r}"));
+            }
+            let ctx = RepairContext {
+                attempt: fsm.total_attempts,
+                max_attempts: crate::repair::MAX_UNIT_ATTEMPTS,
+                gate: f.gate.to_owned(),
+                diagnostics: top.clone(),
+                locations,
+                outside_body,
+                history: hist,
+                raw: condense_evidence(&f.evidence, 3000),
+            };
+            let user = repair_prompt_ex(bundle, *mi, uids, &current(*mi), &ctx);
             let resp = engine
                 .call::<ModuleSynthesisResponse>(Task::Repair, &a, user, "module_repair", 8192)
                 .await?;
             let resp = match resp {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(e) => {
+                    outcomes.push(format!(
+                        "{}: undecodable response ({})",
+                        m.rel_path,
+                        first_line(&e)
+                    ));
+                    rejections.insert(*mi, e);
+                    continue;
+                }
             };
             for u in &resp.units {
                 guard.check_patch(*mi, &u.uid)?;
@@ -1126,13 +1639,36 @@ pub(crate) async fn gate_repair_loop(
                 }
             }
             let allowed = blu_uids(m);
+            let n = resp.units.len();
             match validate_response(m, resp, &HashSet::new(), &allowed) {
-                Ok(b) => patch(*mi, b)?,
-                Err(msg) => warnings.push(format!(
-                    "repair response for {} rejected: {msg}",
-                    m.rel_path
-                )),
+                Ok(b) => {
+                    patch(*mi, b)?;
+                    outcomes.push(format!("patched {n} unit(s) in {}", m.rel_path));
+                }
+                Err(msg) => {
+                    warnings.push(format!(
+                        "repair response for {} rejected: {msg}",
+                        m.rel_path
+                    ));
+                    outcomes.push(format!("{}: rejected ({})", m.rel_path, first_line(&msg)));
+                    rejections.insert(*mi, msg);
+                }
             }
         }
+        let summary = top.first().map(|t| first_line(t)).unwrap_or_default();
+        for u in &all_uids {
+            history.entry(u.clone()).or_default().push(format!(
+                "- attempt {}: {} failed with `{}`",
+                fsm.total_attempts, f.gate, summary
+            ));
+        }
+        attempts.push(AttemptRecord {
+            attempt: fsm.total_attempts,
+            gate: f.gate.to_owned(),
+            fingerprint_0x0d: fp,
+            targets: all_uids,
+            diagnostics: top,
+            outcome: outcomes.join("; "),
+        });
     }
 }

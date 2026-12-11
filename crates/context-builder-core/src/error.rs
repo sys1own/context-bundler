@@ -30,6 +30,8 @@ pub enum BuilderError {
     UnsupportedCrossLangTarget(String),
     #[error("verification failed: {0}")]
     VerificationFailed(String),
+    #[error("verification failed: {}", .0.headline())]
+    GateFailure(Box<crate::failure::FailureReport>),
     #[error("runtime/io error: {0}")]
     RuntimeIo(String),
     #[error("cost cap exceeded: spent ${spent:.4} of ${cap:.2}")]
@@ -48,11 +50,38 @@ impl BuilderError {
             | Self::OutboundLeakDetected(_)
             | Self::SandboxUnavailable
             | Self::UnsupportedCrossLangTarget(_) => EXIT_REFUSAL,
-            Self::VerificationFailed(_) => EXIT_VERIFICATION_FAILED,
+            Self::VerificationFailed(_) | Self::GateFailure(_) => EXIT_VERIFICATION_FAILED,
             Self::RuntimeIo(_) => EXIT_RUNTIME_IO,
             Self::CostCapExceeded { .. } => EXIT_COST_CAP,
             Self::InterruptedCheckpointed(_) => EXIT_INTERRUPTED,
         }
+    }
+}
+
+impl BuilderError {
+    /// Structured failure report for the errors that end a verification: gate or repair failures, outbound leaks,
+    /// immutability violations, and cost or interrupt stops. `None` for input and I/O errors.
+    pub fn failure_report(&self) -> Option<crate::failure::FailureReport> {
+        use crate::failure::FailureReport as R;
+        Some(match self {
+            Self::GateFailure(r) => (**r).clone(),
+            Self::VerificationFailed(m) => R::new("verification_failed", "unknown", m.clone()),
+            Self::OutboundLeakDetected(m) => R::new("outbound_leak", "Gate 5", m.clone()),
+            Self::OracleOrLockViolation { what } => {
+                R::new("lock_violation", "repair guard", what.clone())
+            }
+            Self::CostCapExceeded { spent, cap } => {
+                let mut r = R::new(
+                    "cost_cap",
+                    "none",
+                    format!("spent ${spent:.4} of the ${cap:.2} cap"),
+                );
+                r.spend.cost_usd = *spent;
+                r
+            }
+            Self::InterruptedCheckpointed(m) => R::new("interrupted", "none", m.clone()),
+            _ => return None,
+        })
     }
 }
 

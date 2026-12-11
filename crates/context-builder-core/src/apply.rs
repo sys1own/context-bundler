@@ -604,6 +604,9 @@ pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
             max_rounds: opts.llm.as_ref().map(|l| l.max_repairs).unwrap_or(3) * 2,
             scaffold_only: false,
             repairable: Some(&repairable),
+            waves: &s1.waves.waves,
+            mode: "mode2_apply",
+            run_id: &run_id,
         };
         let stage_dir = ws.stage_dir.clone();
         let new_ref = &new;
@@ -654,6 +657,18 @@ pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&scratch);
+            if let (Some(path), Some(mut rep)) = (&opts.cert_out, e.failure_report()) {
+                if rep.run_id.is_empty() {
+                    rep.run_id = run_id.clone();
+                }
+                if rep.mode.is_empty() {
+                    rep.mode = "mode2_apply".to_owned();
+                }
+                if rep.input_bundle_root_0c.is_empty() {
+                    rep.input_bundle_root_0c = new.header.bundle_root_blake3.clone();
+                }
+                crate::compile::write_failure_report(path, &rep);
+            }
             ws.abort();
             return Err(e);
         }

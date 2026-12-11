@@ -5,6 +5,7 @@
 //! (3) deterministic `@verbatim` auto-promotion; (4) bounded Flash-tier BLU distillation
 //! ([`distill`], optional); (5) self-consistency verification and cryptographic sealing.
 
+pub mod commands;
 pub mod contracts;
 pub mod distill;
 pub mod driver;
@@ -872,7 +873,7 @@ pub fn plan_pack_ir(opts: &PackIrOptions) -> Result<PackIrPlan> {
         });
         oracle_files.push((name, text.clone()));
     }
-    let (build_cmds, test_cmds) = derive_commands(&bundle);
+    let (build_cmds, test_cmds) = commands::derive_commands(&bundle);
     bundle.oracle.build_commands = build_cmds;
     bundle.oracle.test_commands = test_cmds;
     stats.oracle_files = bundle.oracle.test_files.len();
@@ -922,49 +923,6 @@ pub fn plan_pack_ir(opts: &PackIrOptions) -> Result<PackIrPlan> {
         oracle_files,
         repo_name,
     })
-}
-
-fn derive_commands(b: &CbirBundle) -> (Vec<String>, Vec<String>) {
-    let mut build = Vec::new();
-    let mut test = Vec::new();
-    let has = |k: &str| b.manifests.iter().any(|m| m.kind == k);
-    if has("cargo") {
-        build.push("cargo build --offline".to_owned());
-        test.push("cargo test --offline".to_owned());
-    }
-    if has("go_mod") {
-        build.push("go build ./...".to_owned());
-        test.push("go test ./...".to_owned());
-    }
-    if has("package_json") {
-        if let Some(pj) = b
-            .manifests
-            .iter()
-            .find(|m| m.kind == "package_json" && m.rel_path == "package.json")
-        {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pj.raw_text) {
-                if v.pointer("/scripts/build").is_some() {
-                    build.push("npm run build".to_owned());
-                }
-                if v.pointer("/scripts/test").is_some() {
-                    test.push("npm test".to_owned());
-                }
-            }
-        }
-    }
-    if has("cmake") {
-        build.push("cmake -S . -B build && cmake --build build".to_owned());
-        test.push("ctest --test-dir build --output-on-failure".to_owned());
-    }
-    let has_py_tests = b
-        .oracle
-        .test_files
-        .iter()
-        .any(|f| f.kind == "file" && f.rel_path.ends_with(".py"));
-    if has_py_tests || has("pyproject") {
-        test.push("python -m pytest -q".to_owned());
-    }
-    (build, test)
 }
 
 #[allow(dead_code)]

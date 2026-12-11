@@ -156,7 +156,13 @@ pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
     let mut written = Vec::new();
 
     if effective_layout == LayoutChoice::Zip {
-        let layout = emit_auto(&plan.bundle, None, threshold, &tok);
+        // the oracle sidecar is embedded in the archive, so the shards do not repeat the test files
+        let counted = if run.oracle_out.is_some() || run.embed_oracle {
+            context_ir::without_inline_oracle(&plan.bundle)
+        } else {
+            plan.bundle.clone()
+        };
+        let layout = emit_auto(&counted, None, threshold, &tok);
         let (ir_tokens, internal_layout) = match &layout {
             EmittedLayout::Single(text) => (count_tokens(text), IrLayout::Single),
             EmittedLayout::Sharded(sb) => {

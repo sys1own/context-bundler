@@ -320,14 +320,16 @@ mod job {
     }
 }
 
-fn scrubbed_env(cmd: &mut Command, extra: &[(String, String)]) {
+fn scrubbed_env(cmd: &mut Command, extra: &[(String, String)], online: bool) {
     cmd.env_clear();
     for k in ENV_ALLOW {
         if let Ok(v) = std::env::var(k) {
             cmd.env(k, v);
         }
     }
-    cmd.env("CARGO_NET_OFFLINE", "true");
+    if !online {
+        cmd.env("CARGO_NET_OFFLINE", "true");
+    }
     cmd.env("CARGO_TERM_COLOR", "never");
     cmd.env("NO_COLOR", "1");
     cmd.env("CI", "1");
@@ -407,7 +409,10 @@ fn spawn_and_wait(mut cmd: Command, timeout: Duration, backend: &Backend) -> Exe
         }
     };
     let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+    let mut stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+    if timed_out {
+        stderr.push_str(&format!("\n[timed out after {}s]\n", timeout.as_secs()));
+    }
     ExecResult {
         code: status.and_then(|s| s.code()),
         stdout: truncate(stdout, 256 * 1024),
@@ -417,13 +422,28 @@ fn spawn_and_wait(mut cmd: Command, timeout: Duration, backend: &Backend) -> Exe
     }
 }
 
-/// Run one argv in `cwd` under `backend`. `target_dir` redirects build artifacts out of the workspace.
+/// Run one argv in `cwd` under `backend` with the network disabled.
+/// `target_dir` redirects build artifacts out of the workspace.
 pub fn run_argv(
     backend: &Backend,
     cwd: &Path,
     argv: &[String],
     timeout: Duration,
     target_dir: Option<&Path>,
+) -> ExecResult {
+    run_argv_ex(backend, cwd, argv, timeout, target_dir, false)
+}
+
+/// Like [`run_argv`], with `online` re-enabling the network. Only the dependency prefetch step (`cargo fetch`,
+/// `go mod download`, `npm ci --ignore-scripts`: commands that download but never execute project code) runs
+/// online; builds and tests always run with the network disabled.
+pub fn run_argv_ex(
+    backend: &Backend,
+    cwd: &Path,
+    argv: &[String],
+    timeout: Duration,
+    target_dir: Option<&Path>,
+    online: bool,
 ) -> ExecResult {
     let mut extra: Vec<(String, String)> = Vec::new();
     if let Some(t) = target_dir {
@@ -434,18 +454,27 @@ pub fn run_argv(
             let image = std::env::var("CBIR_SANDBOX_IMAGE")
                 .unwrap_or_else(|_| "docker.io/library/rust:latest".to_owned());
             let mut cmd = Command::new(rt);
-            cmd.args([
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "--memory",
-                "4g",
-                "--pids-limit",
-                "512",
-                "-v",
-            ]);
+            cmd.args(["run", "--rm"]);
+            if !online {
+                cmd.args(["--network", "none"]);
+            }
+            cmd.args(["--memory", "4g", "--pids-limit", "512", "-v"]);
             cmd.arg(format!("{}:/work", cwd.display()));
+            if let Some(t) = target_dir {
+                // artifacts and the crate cache live outside the workspace and are shared by the online prefetch
+                // and the offline build, so a prefetched dependency set is visible without network access
+                let registry = t.join("cargo-registry");
+                if std::fs::create_dir_all(&registry).is_ok() {
+                    cmd.arg("-v");
+                    cmd.arg(format!("{}:/target", t.display()));
+                    cmd.arg("-v");
+                    cmd.arg(format!("{}:/usr/local/cargo/registry", registry.display()));
+                    cmd.args(["-e", "CARGO_TARGET_DIR=/target"]);
+                }
+            }
+            if !online {
+                cmd.args(["-e", "CARGO_NET_OFFLINE=true"]);
+            }
             cmd.args(["-w", "/work", &image]);
             cmd.args(argv);
             spawn_and_wait(cmd, timeout, backend)
@@ -479,7 +508,7 @@ pub fn run_argv(
                 c
             };
             cmd.current_dir(cwd);
-            scrubbed_env(&mut cmd, &extra);
+            scrubbed_env(&mut cmd, &extra, online);
             spawn_and_wait(cmd, timeout, backend)
         }
     }
@@ -493,13 +522,32 @@ pub fn run_command_line(
     timeout: Duration,
     target_dir: Option<&PathBuf>,
 ) -> Result<ExecResult> {
+    run_command_line_ex(backend, cwd, line, timeout, target_dir, false)
+}
+
+/// [`run_command_line`] with an explicit network switch (see [`run_argv_ex`]).
+pub fn run_command_line_ex(
+    backend: &Backend,
+    cwd: &Path,
+    line: &str,
+    timeout: Duration,
+    target_dir: Option<&PathBuf>,
+    online: bool,
+) -> Result<ExecResult> {
     let steps = parse_command_line(line)?;
     let mut last = ExecResult::default();
     let mut all_out = String::new();
     let mut all_err = String::new();
     let mut total_ms = 0u64;
     for argv in &steps {
-        last = run_argv(backend, cwd, argv, timeout, target_dir.map(|p| p.as_path()));
+        last = run_argv_ex(
+            backend,
+            cwd,
+            argv,
+            timeout,
+            target_dir.map(|p| p.as_path()),
+            online,
+        );
         all_out.push_str(&last.stdout);
         all_err.push_str(&last.stderr);
         total_ms += last.wall_ms;

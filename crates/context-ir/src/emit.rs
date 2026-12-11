@@ -257,6 +257,17 @@ fn header_toml(b: &CbirBundle, layout: IrLayout) -> String {
 }
 
 /// Emit a single `project.cbir.md` document.
+/// A copy of `b` for emission next to an oracle sidecar: the oracle files keep their `0x01` digests and the `0x0B`
+/// lock but carry no inline content (the sidecar holds it), so the IR text does not repeat every test file.
+pub fn without_inline_oracle(b: &CbirBundle) -> CbirBundle {
+    let mut c = b.clone();
+    for f in &mut c.oracle.test_files {
+        f.content.clear();
+    }
+    c.header.required_features.retain(|f| f != "inline_oracle");
+    c
+}
+
 pub fn emit_single(b: &CbirBundle) -> String {
     let mut out = String::new();
     out.push_str("@@cbir v1\n");

@@ -619,6 +619,26 @@ pub async fn synthesize_module(
     )))
 }
 
+/// Everything a repair round tells the model beyond the module interface.
+#[derive(Debug, Default, Clone)]
+pub struct RepairContext {
+    /// 1-based attempt number and the cap.
+    pub attempt: u32,
+    pub max_attempts: u32,
+    /// `Gate 3` / `Gate 4` / ...
+    pub gate: String,
+    /// Condensed top diagnostics (one block per item).
+    pub diagnostics: Vec<String>,
+    /// `file:line message` plus a numbered source excerpt, for diagnostics inside this module.
+    pub locations: Vec<String>,
+    /// At least one diagnostic lies outside every function body (imports, types, signatures).
+    pub outside_body: bool,
+    /// One line per earlier attempt on these units, so a retry is never the same blind prompt.
+    pub history: Vec<String>,
+    /// Head and tail of the raw toolchain output.
+    pub raw: String,
+}
+
 /// Prompt for a repair round: current bodies of candidate units plus toolchain evidence.
 pub fn repair_prompt(
     bundle: &CbirBundle,
@@ -627,12 +647,61 @@ pub fn repair_prompt(
     current: &BTreeMap<String, String>,
     evidence: &str,
 ) -> String {
+    let ctx = RepairContext {
+        attempt: 1,
+        max_attempts: 3,
+        raw: evidence.to_owned(),
+        ..Default::default()
+    };
+    repair_prompt_ex(bundle, mi, candidates, current, &ctx)
+}
+
+/// [`repair_prompt`] with structured failure context: what failed where, the exact source lines, and what the
+/// earlier attempts already tried.
+pub fn repair_prompt_ex(
+    bundle: &CbirBundle,
+    mi: usize,
+    candidates: &[String],
+    current: &BTreeMap<String, String>,
+    ctx: &RepairContext,
+) -> String {
     let m = &bundle.modules[mi];
     let mut s = block_b(bundle, mi, None);
-    s.push_str("\nREPAIR TASK\nThe assembled module failed native verification. Fix ONLY the units listed below; return bodies for exactly those uids.\n");
+    s.push_str("\nREPAIR TASK\nThe assembled module failed native verification");
+    if !ctx.gate.is_empty() {
+        s.push_str(&format!(" at {}", ctx.gate));
+    }
+    if ctx.attempt > 0 {
+        s.push_str(&format!(
+            " (repair attempt {} of {})",
+            ctx.attempt, ctx.max_attempts
+        ));
+    }
+    s.push_str(". Fix ONLY the units listed below; return bodies for exactly those uids.\n");
     s.push_str("CANDIDATE UNITS: ");
     s.push_str(&candidates.join(", "));
     s.push('\n');
+    if !ctx.locations.is_empty() {
+        s.push_str("\nFAILURE LOCATIONS IN THIS MODULE\n");
+        for l in &ctx.locations {
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
+    if ctx.outside_body {
+        s.push_str(
+            "\nNOTE: at least one error lies outside every function body, in a region that is fixed (imports, types, \
+             signatures, verbatim units). You cannot edit it. Change how the candidate bodies use the named symbols, or \
+             list the complete standard-library import in `extra_std_imports`.\n",
+        );
+    }
+    if !ctx.history.is_empty() {
+        s.push_str("\nPREVIOUS ATTEMPTS ON THESE UNITS (they did not work; do not repeat them)\n");
+        for h in &ctx.history {
+            s.push_str(h);
+            s.push('\n');
+        }
+    }
     s.push_str("\nCURRENT BODIES\n");
     for u in &m.units {
         if let CbirUnitItem::Blu(b) = u {
@@ -646,8 +715,17 @@ pub fn repair_prompt(
             }
         }
     }
-    s.push_str("\nEVIDENCE (compiler / test output, truncated)\n");
-    s.push_str(evidence);
-    s.push('\n');
+    s.push_str("\nEVIDENCE (compiler / test output, condensed)\n");
+    for d in &ctx.diagnostics {
+        s.push_str(d);
+        s.push('\n');
+    }
+    if !ctx.raw.is_empty() {
+        if !ctx.diagnostics.is_empty() {
+            s.push_str("\nRAW OUTPUT (head and tail)\n");
+        }
+        s.push_str(&ctx.raw);
+        s.push('\n');
+    }
     s
 }

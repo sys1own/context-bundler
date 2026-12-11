@@ -189,10 +189,38 @@ Shared `compile` and `apply` flags: `--oracle`, `--compiler-provider`, `--compil
 | `0` | Success, all requested gates passed |
 | `2` | Drift or stale state (missing or stale baseline, stale lockfile, RTCE drift) |
 | `3` | Validation or security refusal (invalid IR, oracle lock violation, outbound leak, sandbox unavailable, missing credentials) |
-| `4` | Verification failed (compiler, tests or gates, repair budget exhausted) |
+| `4` | Verification failed (compiler, tests or gates, repair budget exhausted). A structured failure report is printed to stderr; with `--cert-out` it is also written as `cbir.failure.v1` JSON |
 | `5` | Runtime or I/O error |
 | `6` | Cost cap exceeded; the stage and checkpoint are kept, resume with `--resume <RUN_ID>` |
 | `7` | Interrupted; the stage and checkpoint are kept, resume with `--resume <RUN_ID>` |
+
+### Failure report (exit 4)
+
+On any gate failure, exhausted repair budget or circuit breaker, `compile`, `apply` and `verify` print a capped, structured report after the `error:` line instead of an opaque message:
+
+```text
+error: verification failed: repair_exhausted at Gate 3: unit u_0123456789 (crates/audit/src/gates.rs::Matrix::gate_high) wave 1: unit u_0123456789 exhausted 3 repair attempts
+verification failure report
+  gate:    Gate 3
+  reason:  repair_exhausted
+  units:
+    - unit_id=u_0123456789 module_path=crates/audit/src/gates.rs symbol_name=Matrix::gate_high wave=1
+  attempts:
+    attempt 1 [Gate 3] fingerprint_0x0d=<64 hex> targets=1 outcome=patched, still failing
+        crates/audit/src/gates.rs:11: error[E0308]: mismatched types
+  final diagnostics:
+    crates/audit/src/gates.rs:11: error[E0308]: mismatched types
+  spend:   llm_calls=5 prompt_tokens=... completion_tokens=... cost_usd=...
+  staged workspace kept at: <path>
+  resume with: --resume <RUN_ID>
+```
+
+- `reason` is one of `repair_exhausted`, `circuit_breaker`, `diverging`, `gate_failed`, `oracle_incomplete`, `toolchain_failure`, `outside_repairable_set`, `unattributed`, `no_repair_model`, `repair_budget`, `outbound_leak`, `lock_violation`, `cost_cap` or `interrupted`.
+- Failures that no function body controls are reported immediately and never spend repair calls: a toolchain fault (dependency resolution, linker, missing tool, interpreter, manifest, timeout) is named with its evidence and a hint, and a test run that executes fewer tests than the locked oracle declares is `oracle_incomplete`.
+- Diagnostics are attributed to the unit that contains the failing line. A failure that cannot be attributed names no unit, rather than the first unit of the first module.
+- With `--cert-out FILE`, a `cbir.failure.v1` JSON document (`passed: false`, gate, reason, units, attempts, top diagnostics, spend, sandbox backend, stage path, resume run ID) is written on exit 4, with a Markdown copy next to it (`FILE.md`).
+- On exit 4 from a compile, the staged workspace is kept (build artifacts removed) and `--resume <RUN_ID>` continues from it.
+- Repair prompts carry the failing gate, the failure locations with source excerpts, the condensed compiler output and the history of earlier attempts on the same units.
 
 `context-bundler` uses `0` success, `2` stale manifest, `3` security or config refusal, `4` degraded grounding under `--strict`, `5` runtime error, and `6` encoder cost cap exceeded under `pack-ir`.
 
@@ -215,6 +243,8 @@ Shared `compile` and `apply` flags: `--oracle`, `--compiler-provider`, `--compil
 | 5. Outbound leak scan | Generated code contains no secrets or host paths | no |
 
 The run reports RTCE metrics: `interface_parity`, `boundary_recall`, `topology_jaccard`, `oracle_fidelity` and `untouched_byte_identity`, and writes a `BuildCertificate` (`--cert-out`).
+
+**Commands.** `pack-ir` derives the build and test commands from the manifests. In a Cargo workspace they are workspace-wide (`cargo build --offline --workspace`, `cargo test --offline --workspace --no-fail-fast`), PyO3 `extension-module` crates are excluded from the native test run, and `python -m pytest` is only recorded when pytest can collect something. `context-builder` applies the same normalization to commands from older IRs. Before Gates 3 and 4, a one-time online prefetch (`cargo fetch`, `go mod download`, `npm ci --ignore-scripts`) populates the dependency cache so the offline gate commands can resolve it; set `CBIR_NO_PREFETCH=1` to disable it.
 
 **Repair.** When Gate 3 or 4 fails, diagnostics are parsed (rustc, tsc, go, gcc, Python, panics), mapped to units, and a repair request is made. At most 3 attempts per unit and 6 per module. A repeated `0x0D` diagnostic fingerprint or diverging errors trip a circuit breaker (exit 4). The immutability guard allows repair patches only on BLU units, and in Mode 2 only on the dirty set; a patch to a verbatim unit is refused with exit 3, and a tampered oracle is refused with exit 3.
 
@@ -316,7 +346,7 @@ A 7-file, 425-line Rust crate (`ledgerlite`, a money and ledger library with a v
 
 - A BuildCertificate is a content commitment, not a digital signature.
 - Escaped UNC paths inside source string literals (`"\\\\server\\share"`) are not redacted by the host-path sanitizer.
-- C and C++ scaffolds use a bare `abort();` sentinel, so the sentinel text cannot be searched for in those languages.
+- C and C++ scaffolds use a `__builtin_trap();` sentinel (it needs no header), which assumes GCC or Clang.
 - Gate 2 can only observe what the IR carries; endpoints evidenced only in out-of-IR files are reported, not enforced.
 - Gates 3 and 4 run the repository's own toolchain. Without a container or OS isolation backend they need `--allow-host-exec`.
 - Live Mode 1 on very large repositories has not been exercised; use `--dry-run` and `--max-cost-usd` first.
@@ -334,6 +364,6 @@ cargo publish --dry-run -p context-ir      # then context-bundler-core, context-
 
 Publish in that order: `cargo publish --dry-run` for a dependent crate resolves its path dependencies from crates.io, so it can only pass after the crate before it has been published.
 
-The workspace test suite (98 tests) runs entirely offline: provider traffic is simulated with a local wiremock server, and the live-model protocol above is a separate manual campaign. CI and release workflow templates are in `docs/ci/ci.yml` and `docs/ci/release.yml`.
+The workspace test suite (more than 120 tests) runs entirely offline: provider traffic is simulated with a local wiremock server, and the live-model protocol above is a separate manual campaign. CI and release workflow templates are in `docs/ci/ci.yml` and `docs/ci/release.yml`.
 
 Licensed under the MIT License. See [LICENSE](LICENSE).

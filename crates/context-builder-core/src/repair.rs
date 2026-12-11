@@ -31,6 +31,8 @@ pub struct RepairFsm {
     last_error_count: Option<usize>,
     worse_streak: u32,
     pub total_attempts: u32,
+    /// `(module path, uid)` of the unit whose cap stopped the loop, when it ended in `Exhausted`.
+    pub last_exhausted: Option<(String, String)>,
 }
 
 /// Remove volatile tokens (numbers, hex addresses, durations, absolute path prefixes) from evidence text.
@@ -81,11 +83,13 @@ impl RepairFsm {
         }
         for (m, u) in targets {
             if self.unit_attempts.get(u).copied().unwrap_or(0) >= MAX_UNIT_ATTEMPTS {
+                self.last_exhausted = Some((m.clone(), u.clone()));
                 return RepairOutcome::Exhausted(format!(
                     "unit {u} exhausted {MAX_UNIT_ATTEMPTS} repair attempts"
                 ));
             }
             if self.module_attempts.get(m).copied().unwrap_or(0) >= MAX_MODULE_ATTEMPTS {
+                self.last_exhausted = Some((m.clone(), u.clone()));
                 return RepairOutcome::Exhausted(format!(
                     "module {m} exhausted {MAX_MODULE_ATTEMPTS} repair attempts"
                 ));
@@ -160,15 +164,47 @@ fn idents(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Map diagnostics and failing tests to `(module index -> BLU uids)` repair candidates.
-pub fn map_candidates(
+/// Where a failure points. The repair loop only asks the model about units that can plausibly have caused it.
+#[derive(Debug, Default, Clone)]
+pub struct Attribution {
+    /// `module index -> BLU uids` worth repairing.
+    pub cands: BTreeMap<usize, Vec<String>>,
+    /// Diagnostics that point into a file that is neither a module nor a locked oracle file (a manifest, a build
+    /// script, a generated file): no body repair can change those.
+    pub foreign: Vec<Diagnostic>,
+    /// Diagnostics located inside a module but outside every BLU body (imports, types, container shells,
+    /// verbatim units), with the module index.
+    pub outside_body: Vec<(usize, Diagnostic)>,
+    /// Diagnostics in a fixed region whose named identifiers no BLU body uses: nothing the model controls.
+    pub unrepairable: Vec<(usize, Diagnostic)>,
+}
+
+/// Identifiers a diagnostic names in backticks or quotes (`cannot find type `Foo` in this scope`).
+fn message_idents(msg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut parts = msg.split(['`', '\'', '"']);
+    parts.next();
+    for (i, p) in parts.enumerate() {
+        if i % 2 == 0 {
+            out.extend(
+                p.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|s| s.len() > 1 && !s.chars().all(|c| c.is_ascii_digit()))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    out
+}
+
+/// Map diagnostics and failing tests to `(module index -> BLU uids)` repair candidates, keeping track of what
+/// cannot be attributed to a body at all.
+pub fn attribute(
     bundle: &CbirBundle,
     diags: &[Diagnostic],
     failed_tests: &[String],
     texts: &HashMap<String, String>,
-) -> BTreeMap<usize, Vec<String>> {
-    let out: std::cell::RefCell<BTreeMap<usize, Vec<String>>> =
-        std::cell::RefCell::new(BTreeMap::new());
+) -> Attribution {
+    let mut att = Attribution::default();
     let all_blus = |mi: usize| -> Vec<String> {
         bundle.modules[mi]
             .units
@@ -182,13 +218,12 @@ pub fn map_candidates(
             })
             .collect()
     };
-    let add = |mi: usize, uid: String| {
-        let mut o = out.borrow_mut();
-        let v = o.entry(mi).or_default();
+    fn add(att: &mut Attribution, mi: usize, uid: String) {
+        let v = att.cands.entry(mi).or_default();
         if !v.contains(&uid) {
             v.push(uid);
         }
-    };
+    }
     let by_path: HashMap<&str, usize> = bundle
         .modules
         .iter()
@@ -212,6 +247,8 @@ pub fn map_candidates(
         if let Some(&mi) = by_path.get(d.file.as_str()) {
             let m = &bundle.modules[mi];
             let mut mapped = false;
+            // BLU uid -> source text of that unit in the current module text
+            let mut blu_text: Vec<(String, String)> = Vec::new();
             if let (Some(text), Some(lang)) =
                 (texts.get(&m.rel_path), language_from_tag(&m.language))
             {
@@ -219,10 +256,16 @@ pub fn map_candidates(
                     let map = uid_by_qual(mi);
                     for u in &st.units {
                         let (s, e) = (line_of(text, u.range.0), line_of(text, u.range.1));
+                        let unit = map.get(&u.qualname);
+                        if let Some((uid, true)) = unit {
+                            let hi = u.range.1.min(text.len());
+                            let lo = u.range.0.min(hi);
+                            blu_text.push((uid.clone(), text[lo..hi].to_owned()));
+                        }
                         if d.line >= s && d.line <= e {
-                            if let Some((uid, is_blu)) = map.get(&u.qualname) {
+                            if let Some((uid, is_blu)) = unit {
                                 if *is_blu {
-                                    add(mi, uid.clone());
+                                    add(&mut att, mi, uid.clone());
                                     mapped = true;
                                 }
                             }
@@ -230,10 +273,26 @@ pub fn map_candidates(
                     }
                 }
             }
-            if !mapped {
-                for u in all_blus(mi) {
-                    add(mi, u);
-                }
+            if mapped {
+                continue;
+            }
+            // the error lies outside every BLU body
+            att.outside_body.push((mi, d.clone()));
+            let idents = message_idents(&d.message);
+            let users: Vec<String> = if idents.is_empty() {
+                all_blus(mi)
+            } else {
+                blu_text
+                    .iter()
+                    .filter(|(_, t)| idents.iter().any(|i| t.contains(i.as_str())))
+                    .map(|(u, _)| u.clone())
+                    .collect()
+            };
+            if users.is_empty() {
+                att.unrepairable.push((mi, d.clone()));
+            }
+            for u in users {
+                add(&mut att, mi, u);
             }
         } else if bundle
             .oracle
@@ -242,6 +301,8 @@ pub fn map_candidates(
             .any(|t| t.rel_path == d.file)
         {
             test_related = true;
+        } else {
+            att.foreign.push(d.clone());
         }
     }
     if !failed_tests.is_empty() || test_related {
@@ -260,7 +321,7 @@ pub fn map_candidates(
                 if t.kind == "fragment" {
                     if let Some(&mi) = by_path.get(t.append_to.as_str()) {
                         for u in all_blus(mi) {
-                            add(mi, u);
+                            add(&mut att, mi, u);
                         }
                     }
                 }
@@ -274,18 +335,21 @@ pub fn map_candidates(
                         .next()
                         .unwrap_or("");
                     if ident_sets.iter().any(|s| s.contains(leaf)) {
-                        add(mi, b.uid.0.clone());
+                        add(&mut att, mi, b.uid.0.clone());
                     }
                 }
             }
         }
     }
-    if out.borrow().is_empty() {
-        for mi in 0..bundle.modules.len() {
-            for u in all_blus(mi) {
-                add(mi, u);
-            }
-        }
-    }
-    out.into_inner()
+    att
+}
+
+/// Back-compatible candidate map (see [`attribute`]).
+pub fn map_candidates(
+    bundle: &CbirBundle,
+    diags: &[Diagnostic],
+    failed_tests: &[String],
+    texts: &HashMap<String, String>,
+) -> BTreeMap<usize, Vec<String>> {
+    attribute(bundle, diags, failed_tests, texts).cands
 }

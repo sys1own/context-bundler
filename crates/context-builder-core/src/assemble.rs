@@ -13,16 +13,27 @@ fn is_brace_language(lang: &str) -> bool {
     !lang.eq_ignore_ascii_case("python")
 }
 
-fn sentinel_body(lang: &str) -> String {
+/// Whether a Rust signature declares a `const fn`: `todo!("..")` expands to a formatting macro, which is not
+/// callable in a constant context (E0015), whereas `panic!("literal")` is.
+fn is_const_fn(signature: &str) -> bool {
+    signature
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .take_while(|t| *t != "fn")
+        .any(|t| t == "const")
+}
+
+fn sentinel_body(lang: &str, signature: &str) -> String {
     match lang.to_ascii_uppercase().as_str() {
+        "RUST" if is_const_fn(signature) => "panic!(\"cbir: unimplemented\")".to_owned(),
         "RUST" => "todo!(\"cbir: unimplemented\")".to_owned(),
         "PYTHON" => "raise NotImplementedError(\"cbir: unimplemented\")".to_owned(),
         "TYPESCRIPT" | "TSX" | "JAVASCRIPT" => {
             "throw new Error(\"cbir: unimplemented\");".to_owned()
         }
         "GO" => "panic(\"cbir: unimplemented\")".to_owned(),
-        // C and C++: abort() terminates without needing the callee's return type to be constructible.
-        _ => "abort();".to_owned(),
+        // C and C++: a trap needs neither an include (`abort` needs <stdlib.h>, which a freestanding
+        // translation unit may not have) nor a constructible return type.
+        _ => "__builtin_trap(); /* cbir: unimplemented */".to_owned(),
     }
 }
 
@@ -121,7 +132,7 @@ pub fn render_unit(lang: &str, item: &CbirUnitItem, bodies: &HashMap<String, Str
             let body = bodies
                 .get(&b.uid.0)
                 .cloned()
-                .unwrap_or_else(|| sentinel_body(lang));
+                .unwrap_or_else(|| sentinel_body(lang, &b.signature));
             if is_brace_language(lang) {
                 // a trailing line comment on the last signature line would swallow the opening brace
                 let last = b.signature.rsplit('\n').next().unwrap_or("");
@@ -270,4 +281,27 @@ pub fn render_workspace(
     }
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     out
+}
+
+#[cfg(test)]
+mod sentinel_tests {
+    use super::{is_const_fn, sentinel_body};
+
+    #[test]
+    fn const_fn_gets_a_const_evaluable_sentinel() {
+        assert!(is_const_fn("pub const fn new() -> Self"));
+        assert!(is_const_fn("pub(crate) const unsafe fn raw() -> u8"));
+        assert!(!is_const_fn("pub fn constant() -> u8"));
+        assert!(!is_const_fn("fn f(const_value: u8)"));
+        assert!(sentinel_body("rust", "pub const fn new() -> Self").starts_with("panic!"));
+        assert!(sentinel_body("rust", "pub fn new() -> Self").starts_with("todo!"));
+    }
+
+    #[test]
+    fn c_sentinel_needs_no_include() {
+        let b = sentinel_body("c", "int add(int a, int b)");
+        assert!(b.contains("__builtin_trap"), "{b}");
+        assert!(!b.contains("abort"), "abort() needs <stdlib.h>: {b}");
+        assert!(b.contains(super::SENTINEL));
+    }
 }

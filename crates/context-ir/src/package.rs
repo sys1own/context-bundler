@@ -586,7 +586,12 @@ impl IrPackage {
         oracle_bytes: Option<&[u8]>,
         base_bytes: Option<&[u8]>,
     ) -> Result<PackageManifest, PackageError> {
-        let mut sealed = bundle.clone();
+        // the embedded sidecar holds the oracle files; the shards do not repeat them
+        let mut sealed = if oracle_bytes.is_some() {
+            crate::emit::without_inline_oracle(bundle)
+        } else {
+            bundle.clone()
+        };
         seal_bundle(&mut sealed);
 
         let mut files: BTreeMap<String, (Vec<u8>, CompressionMethod)> = BTreeMap::new();
@@ -685,7 +690,11 @@ impl IrPackage {
         base_file: Option<String>,
         base_blake3: Option<String>,
     ) -> Result<(ShardedBundle, PackageManifest), PackageError> {
-        let mut sealed = bundle.clone();
+        let mut sealed = if oracle_file.is_some() {
+            crate::emit::without_inline_oracle(bundle)
+        } else {
+            bundle.clone()
+        };
         seal_bundle(&mut sealed);
         let sb = emit_sharded(&sealed);
 

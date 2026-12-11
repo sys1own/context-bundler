@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 keywords = ["context", "llm", "ir", "cbir"]
 categories = ["development-tools", "parser-implementations"]

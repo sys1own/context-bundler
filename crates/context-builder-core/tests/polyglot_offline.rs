@@ -86,7 +86,7 @@ async fn seven_languages_scaffold_with_full_gate1_parity_and_gate2_recall() {
     ] {
         let t = std::fs::read_to_string(work.path().join("scaf").join(f)).unwrap();
         assert!(
-            t.contains("cbir: unimplemented") || (f.starts_with("c") && t.contains("abort();")),
+            t.contains("cbir: unimplemented"),
             "{f} must carry the sentinel body"
         );
     }
