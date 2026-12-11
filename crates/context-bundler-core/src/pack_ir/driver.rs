@@ -9,6 +9,7 @@ use context_ir::{
     bytes_blake3_0x01, emit_auto, emit_single, write_atomic,
 };
 
+use super::dev_mode::{DevFormat, DevPackOptions, build_dev_document, strip_unit_hashes};
 use super::distill::{
     BluCache, EncoderConfig, EncoderEstimate, EncoderReport, distill_blus, estimate_encoder,
 };
@@ -47,6 +48,8 @@ pub struct PackIrRun {
     pub model_id: String,
     pub encoder: EncoderConfig,
     pub blu_cache_path: Option<PathBuf>,
+    /// `--dev`: emit the hashless `cbir.v2` document (or a stripped `cbir.v1`).
+    pub dev: Option<DevPackOptions>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +85,147 @@ fn relative_sidecar_ref(dir: &Path, target: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn base_bytes_for(
+    run: &PackIrRun,
+    plan: &super::PackIrPlan,
+    written: &mut Vec<PathBuf>,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(base_path) = &run.with_base {
+        let baseline = emit_single(&plan.bundle);
+        BaseSidecar::create(base_path, &plan.base_files, &baseline, &plan.bundle)?;
+        written.push(base_path.clone());
+        Ok(Some(std::fs::read(base_path)?))
+    } else if run.embed_base {
+        let baseline = emit_single(&plan.bundle);
+        let tmp = std::env::temp_dir().join(format!(
+            "cbir-embed-base-{}-{}.cbir-base",
+            std::process::id(),
+            plan.bundle.header.bundle_root_blake3
+        ));
+        BaseSidecar::create(&tmp, &plan.base_files, &baseline, &plan.bundle)?;
+        let bytes = std::fs::read(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Emit the `cbir.v2` document for `--dev`. Returns `(ir_tokens, internal layout)`.
+fn write_dev_v2(
+    run: &PackIrRun,
+    plan: &super::PackIrPlan,
+    dev: &DevPackOptions,
+    effective_layout: LayoutChoice,
+    threshold: usize,
+    written: &mut Vec<PathBuf>,
+) -> Result<(usize, IrLayout)> {
+    let oracle_external = run.oracle_out.is_some() || run.embed_oracle;
+    let base_bytes = base_bytes_for(run, plan, written)?;
+    let base_hash = base_bytes.as_deref().map(bytes_blake3_0x01);
+    let (doc, state) = build_dev_document(&plan.bundle, dev, !oracle_external, base_hash.clone())?;
+    let single_text = context_ir::v2::emit_dev(&doc);
+    let single_tokens = count_tokens(&single_text);
+    let internal = match effective_layout {
+        LayoutChoice::Single => IrLayout::Single,
+        LayoutChoice::Sharded => IrLayout::Sharded,
+        _ => {
+            if single_tokens > threshold {
+                IrLayout::Sharded
+            } else {
+                IrLayout::Single
+            }
+        }
+    };
+    let oracle_bytes = if oracle_external {
+        let sc = OracleSidecar::from_bundle(&plan.bundle);
+        if let Some(p) = &run.oracle_out {
+            sc.write(p)?;
+            written.push(p.clone());
+        }
+        Some(sc.to_bytes()?)
+    } else {
+        None
+    };
+    let err = |e: context_ir::PackageError| ContextBundlerError::InvalidConfig(e.to_string());
+    let tokens;
+    if effective_layout == LayoutChoice::Zip {
+        let sh = (internal == IrLayout::Sharded).then(|| context_ir::v2::emit_dev_sharded(&doc));
+        tokens = match &sh {
+            Some(s) => {
+                count_tokens(&s.index_toml)
+                    + s.shards.iter().map(|(_, c)| count_tokens(c)).sum::<usize>()
+            }
+            None => single_tokens,
+        };
+        IrPackage::write_dev_zip(
+            &doc,
+            Some(&state),
+            &run.out,
+            internal,
+            oracle_bytes.as_deref(),
+            base_bytes.as_deref(),
+        )
+        .map_err(err)?;
+        written.push(run.out.clone());
+    } else if internal == IrLayout::Sharded {
+        let sh = context_ir::v2::emit_dev_sharded(&doc);
+        tokens = count_tokens(&sh.index_toml)
+            + sh.shards
+                .iter()
+                .map(|(_, c)| count_tokens(c))
+                .sum::<usize>();
+        let base_ref = base_bytes
+            .as_ref()
+            .filter(|_| run.embed_base)
+            .map(|_| DEFAULT_EMBEDDED_BASE.to_owned());
+        let oracle_ref = if run.embed_oracle {
+            Some(DEFAULT_EMBEDDED_ORACLE.to_owned())
+        } else {
+            run.oracle_out
+                .as_ref()
+                .and_then(|p| relative_sidecar_ref(&run.out, p))
+        };
+        IrPackage::write_dev_dir(
+            &doc,
+            Some(&state),
+            &run.out,
+            IrLayout::Sharded,
+            oracle_ref,
+            base_ref.clone(),
+            base_ref.as_ref().and(base_hash.clone()),
+        )
+        .map_err(err)?;
+        if run.embed_base {
+            if let Some(b) = &base_bytes {
+                write_atomic(&run.out.join(DEFAULT_EMBEDDED_BASE), b).map_err(err)?;
+                written.push(run.out.join(DEFAULT_EMBEDDED_BASE));
+            }
+        }
+        if run.embed_oracle {
+            if let Some(b) = &oracle_bytes {
+                write_atomic(&run.out.join(DEFAULT_EMBEDDED_ORACLE), b).map_err(err)?;
+                written.push(run.out.join(DEFAULT_EMBEDDED_ORACLE));
+            }
+        }
+        written.push(run.out.join("index.cbir.toml"));
+        for (rel, _) in &sh.shards {
+            written.push(run.out.join(rel));
+        }
+    } else {
+        if run.embed_base || run.embed_oracle {
+            return Err(ContextBundlerError::InvalidConfig(
+                "--embed-base/--embed-oracle need --layout zip or --layout sharded (a single file cannot hold sidecars)".into(),
+            ));
+        }
+        tokens = single_tokens;
+        IrPackage::write_dev_file(&doc, Some(&state), &run.out).map_err(err)?;
+        written.push(run.out.clone());
+        written.push(context_ir::v2::state_path_for_file(&run.out));
+    }
+    Ok((tokens, internal))
 }
 
 pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
@@ -154,6 +298,40 @@ pub async fn run_pack_ir(run: PackIrRun) -> Result<PackIrOutcome> {
         .unwrap_or(AUTO_SHARD_THRESHOLD_TOKENS);
     let tok = |s: &str| count_tokens(s);
     let mut written = Vec::new();
+    let dev_v2 = run
+        .dev
+        .as_ref()
+        .filter(|d| d.format == DevFormat::Cbir2)
+        .cloned();
+    if let Some(dev) = dev_v2 {
+        let (ir_tokens, internal) =
+            write_dev_v2(&run, &plan, &dev, effective_layout, threshold, &mut written)?;
+        if effective_layout != LayoutChoice::Zip {
+            if let Some(base_path) = &run.with_base {
+                if !written.contains(base_path) {
+                    let baseline = emit_single(&plan.bundle);
+                    BaseSidecar::create(base_path, &plan.base_files, &baseline, &plan.bundle)?;
+                    written.push(base_path.clone());
+                }
+            }
+        }
+        let raw_tokens = plan.stats.raw_tokens;
+        return Ok(PackIrOutcome {
+            plan,
+            estimate: None,
+            report,
+            written,
+            ir_tokens,
+            raw_tokens,
+            sharded: internal == IrLayout::Sharded,
+            zip: effective_layout == LayoutChoice::Zip,
+        });
+    }
+    if let Some(dev) = &run.dev {
+        if dev.strip_hashes && effective_layout == LayoutChoice::Single {
+            plan.bundle = strip_unit_hashes(&plan.bundle);
+        }
+    }
 
     if effective_layout == LayoutChoice::Zip {
         // the oracle sidecar is embedded in the archive, so the shards do not repeat the test files

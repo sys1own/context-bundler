@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod contracts;
+pub mod dev_mode;
 pub mod distill;
 pub mod driver;
 pub mod sidecar;

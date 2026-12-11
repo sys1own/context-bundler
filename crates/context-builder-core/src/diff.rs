@@ -8,7 +8,6 @@ use serde::Serialize;
 use context_ir::schema::*;
 use context_ir::seal_bundle;
 
-use crate::compile::load_package_for_edit;
 use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,10 +355,16 @@ pub fn summarize(old: &CbirBundle, new: &CbirBundle, d: &IrDiff) -> DiffReport {
 
 /// `context-builder diff`: zero-LLM, zero-network.
 pub fn diff_paths(old_ir: &Path, new_ir: &Path) -> Result<DiffReport> {
-    let mut old = load_package_for_edit(old_ir)?.bundle;
-    let mut new = load_package_for_edit(new_ir)?.bundle;
+    let old_pkg = crate::devmode::load_dev_for_edit(old_ir, true)?;
+    let new_pkg = crate::devmode::load_dev_for_edit(new_ir, true)?;
+    let mut old = old_pkg.bundle;
+    let mut new = new_pkg.bundle;
     seal_bundle(&mut old);
     seal_bundle(&mut new);
+    if new_pkg.dev.is_some() {
+        // hashless edits: recover unit identity across renames and moves before diffing
+        crate::devmode::reconcile_into(&old, &mut new);
+    }
     let d = diff_bundles(&old, &new);
     Ok(summarize(&old, &new, &d))
 }

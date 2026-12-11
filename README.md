@@ -65,6 +65,30 @@ Everything runs as a single statically linked binary per tool. Incremental cache
 - **Oracle.** The repository's own tests are carried as a locked oracle (inline in the IR, in an external `.cbir.oracle` sidecar, or embedded inside a sharded directory / `.cbir.zip` via `--embed-oracle`). Any generated code is judged against it, and the model can never edit it.
 - **Sidecars.** `--with-base` writes `.cbir-base`, a zstd-compressed exact-bytes snapshot used to restore lockfiles, binary assets, secret-bearing files and untouched files byte for byte. `--embed-base` places `base.cbir-base` directly inside a sharded directory or `.cbir.zip` so `context-builder apply` can auto-discover it without a manual `--base` flag.
 
+## `cbir.v2` Dev-Mode
+
+`cbir.v2` is a hashless, compact, human- and LLM-editable view of the same IR. It bridges losslessly to `cbir.v1`, so every v1 bundle, `.cbir.zip`, sharded directory and CLI/MCP command keeps working unchanged. `pack-ir --dev` never prunes a function: the document stays compilable.
+
+- **Two states.** `mode=dev` is plain editable text. `mode=sealed` is the same text plus a `.cbir-state` sidecar that records every commitment (`context-builder seal`). A sealed document is verified fail-closed on load; any edit exits 3.
+- **Compression** comes from stripping derived hashes, eliding `@defaults`, compact type syntax (`T?`, `T!E`, `[T]`), a compact encoding of the deterministic outline, bare call names when unambiguous, and moving the oracle and baseline out of band (`.cbir.oracle`, `.cbir-base`).
+- **Fault-tolerant parsing, three tiers.** Tier 1 is the strict fast path. Tier 2 auto-heals deterministic noise: conversational prose, wrapper code fences, a missing `#!cbir v2` header, key aliases (`preconditions`/`requires` to `pre`, `postconditions`/`ensures` to `post`, `invariants` to `inv`, `deps`/`callees` to `calls`, `logic`/`body`/`steps` to `do`), stale hash keys, CRLF and indentation drift. Tier 3 skips the ambiguous block and asks for confirmation. Security findings (path traversal, secrets, undeclared crates in patch-added code, contradictory duplicate units) fail closed with exit 3 and are never healed.
+- **Hashless reconciliation.** `apply` matches units to the baseline by pinned id, then module and name, then signature, call and body similarity (renames are recovered), then classifies each unit as untouched, dirty, added or removed. The locked oracle cannot change through v2 edits.
+- **`@patch` overlays** (`@add`, `@edit`, `@remove`, `@rename`, `@intent`) can be appended to a document or applied from a file with `apply --patch` (strict) or `apply --patch --heal` (accepts repairs).
+
+```bash
+# Encode to a hashless dev IR (zero-LLM shown; drop --no-llm and add --encoder-provider to distill)
+context-bundler pack-ir . --dev --no-llm --layout single --out project.cbir.md --with-base project.cbir-base --oracle-out project.cbir.oracle
+
+# Repair, canonicalize, apply a (possibly damaged) LLM patch, seal
+context-builder heal feature.cbir.patch --json
+context-builder fmt project.cbir.md --check
+context-builder apply project.cbir.md --base project.cbir-base --oracle project.cbir.oracle --patch feature.cbir.patch --heal --out out
+context-builder seal project.cbir.md --out sealed.cbir.md --oracle project.cbir.oracle --base project.cbir-base
+
+# Refresh the IR from the repository while keeping human @policy, @inv, @glossary and unit intent
+context-bundler sync-ir . --ir project.cbir.md --out project.cbir.md --base project.cbir-base --no-llm
+```
+
 ## Fidelity modes
 
 | Mode | Command | LLM use | What you get | Fidelity guarantee |
@@ -159,7 +183,8 @@ context-builder pack my-editable.cbir --out my-updated.cbir.zip
 | `inspect` | Code-HIN topology, Tarjan SCC cycles, Kahn layers, cross-boundary bridges |
 | `cache stats \| clear \| gc` | Manage the external `redb` cache |
 | `config init \| show \| path` | Manage `~/.config/context-bundler/config.toml` (API keys are redacted on display) |
-| `pack-ir` | Encode a repository into a sealed, compilable `cbir.v1` IR |
+| `pack-ir` | Encode a repository into a sealed, compilable `cbir.v1` IR, or with `--dev` a hashless `cbir.v2` IR |
+| `sync-ir` | Re-scan a repository and 3-way merge it into an existing editable `cbir.v2` IR (human intent is preserved) |
 | `mcp` | Stdio JSON-RPC 2.0 MCP server (repository map tools) |
 
 `bundle` flags: `--budget` (default 24000), `--format md|xml|json`, `-o/--out`, `--stdout`, `--focus` (repeatable), `--diff <GIT_REF>`, `--no-incremental`, `--cache-dir`, `--local-cache`, `--no-llm` (default), `--llm`, `--provider`, `--model`, `--base-url`, `--dry-run`, `--strict`, `--max-concurrency`.
@@ -175,12 +200,15 @@ All `context-builder` subcommands accept a single `.cbir.md` file, a sharded bun
 | `compile <IR> --out <DIR>` | Mode 1 clean-room compilation, or Mode 3 with `--scaffold-only` (auto-loads embedded oracle) |
 | `apply <IR> [--base <DIR\|.cbir-base>] --out <DIR>` | Mode 2 differential apply (auto-uses embedded `base.cbir-base` when `--base` is omitted) |
 | `verify <IR> --target <DIR>` | Zero-LLM audit of an existing workspace (Gates 1-5; `--static-only` runs Gates 1, 2 and the leak scan) |
+| `heal <FILE>` | Repair a damaged `cbir.v2` document or `@patch` file into canonical form (deterministic, zero LLM; `-w` writes, `--json` reports) |
+| `fmt <FILE>` | Canonicalize a `cbir.v2` document (`-w` writes, `--check` exits non-zero on drift); refuses input that needs a fail-closed decision |
+| `seal <IR> --out <PATH>` | Seal a `cbir.v2` dev document: record every commitment in `.cbir-state` and switch to `mode=sealed` (`--oracle`, `--base`) |
 | `diff <OLD_IR> <NEW_IR>` | Two-tier Merkle diff and forward cone across any combination of file, directory, or `.cbir.zip` (`--json`) |
 | `mcp <IR>` | Stdio JSON-RPC 2.0 MCP server for IR editing and incremental compile (re-seals sharded dirs and `.cbir.zip` atomically) |
 | `unpack <ZIP> --out <DIR>` | Validate and extract a `.cbir.zip` archive into an editable directory with its sidecars |
 | `pack <IR> --out <ZIP>` | Validate and deterministically pack an IR directory or `.cbir.md` (plus optional `--with-base` / `--oracle`) into a sealed `.cbir.zip` |
 
-Shared `compile` and `apply` flags: `--oracle`, `--compiler-provider`, `--compiler-model`, `--repair-provider`, `--repair-model`, `--base-url`, `--api-key-env`, `--max-repairs` (default 3), `--max-concurrency` (default 4), `--max-cost-usd` (default 1), `--dry-run`, `--sandbox auto|container|apple-container|os|none`, `--allow-host-exec`, `--format-code`, `--skip-gates`, `--cert-out`, `--force`. `compile` adds `--scaffold-only`, `--resume <RUN_ID>` and `--base`. `apply` adds `--allow-lockfile-refresh`, `--emit-patch <FILE>` and `--in-place`.
+Shared `compile` and `apply` flags: `--oracle`, `--compiler-provider`, `--compiler-model`, `--repair-provider`, `--repair-model`, `--base-url`, `--api-key-env`, `--max-repairs` (default 3), `--max-concurrency` (default 4), `--max-cost-usd` (default 1), `--dry-run`, `--sandbox auto|container|apple-container|os|none`, `--allow-host-exec`, `--format-code`, `--skip-gates`, `--cert-out`, `--force`. `compile` adds `--scaffold-only`, `--resume <RUN_ID>` and `--base`. `apply` adds `--allow-lockfile-refresh`, `--emit-patch <FILE>`, `--in-place`, `--patch <FILE>` (apply a `@patch` overlay first) and `--heal` (accept deterministic repairs of a non-canonical patch).
 
 ### Exit codes (`context-builder`)
 
@@ -305,6 +333,21 @@ Both tools expose a newline-delimited JSON-RPC 2.0 stdio server (`protocolVersio
 | `compile_dirty_cone` | Report or run the Mode 2 cone against the baseline, subject to `--max-cost-usd` |
 | `verify_roundtrip` | Run the static gates against a workspace |
 
+With a `cbir.v2` IR the server adds the dev tools below (every input schema is JSON Schema 2020-12). Mutating tools write atomically, re-load what they wrote, and refuse sealed IRs; `expected_digest` (from `get_ir_overview`) is an optimistic lock. `patch_ir_module` refuses a v2 IR and points to these tools.
+
+| Tool | Behavior |
+|---|---|
+| `get_ir_overview` | Mode, repo, defaults, policies, invariants, modules with unit counts, topology and the content digest |
+| `read_ir_unit` | Canonical text of one unit plus its direct callees and callers |
+| `search_ir_contracts` | Case-insensitive search over names, signatures, `pre`/`post`/`inv`/`errs` lines, intents, policies, invariants and topology |
+| `apply_ir_delta` | Apply an `@patch` overlay transactionally (strict unless `heal=true`; security findings are refused) |
+| `add_ir_unit` | Add units to a module (created when missing) |
+| `set_ir_policy` | Add, replace or remove an `@policy` rule |
+| `heal_and_validate_ir` | Repair text (or the IR on disk) and report recovery diagnostics and validator findings |
+| `preview_dirty_cone` | Zero-LLM reconciliation: dirty units, forward cone, renames, projected LLM units |
+| `compile_dev` | Differential compile of the dirty cone (`dry_run` defaults to true) |
+| `seal_ir_package` | Seal the dev IR into `out` |
+
 Register with Claude Code: `claude mcp add context-builder -- context-builder mcp project.cbir.md`.
 
 ## Measured results
@@ -341,6 +384,37 @@ A 7-file, 425-line Rust crate (`ledgerlite`, a money and ledger library with a v
 - After `apply`, `diff -r` against the Mode 1 output shows one differing file (`src/money.rs`), and the emitted patch is a single hunk. The other 10 files and every sibling function are byte-identical (`untouched_byte_identity=1.000`).
 - On a project this small the IR (10,521 tokens) is larger than the source (3,595 tokens), a ratio of 0.34x, because each unit carries 64-hex hashes and the oracle is stored inline. The IR is a verification vehicle, not a size optimization, at this scale.
 - Compile spent 0.0031 USD against a 0.0032 projection.
+
+### `cbir.v2` Dev-Mode
+
+Measured with release binaries on Windows x86_64. Tokens are `cl100k_base`. "Semantic units" are the `@fn` units (v1 `@@unit` records); the whole document also carries verbatim types, imports, verbatim units and manifests, which must stay byte-exact for the compile to reproduce the source, so it compresses less. Both IRs are zero-LLM and the v2 oracle is stored out of band.
+
+| Repository | Section | v1 | v2 | Ratio (bytes / tokens) |
+|---|---|---|---|---|
+| `context-bundler` (this repo) | whole document | 975,773 B / 289,830 tok | 496,061 B / 132,832 tok | 1.97x / 2.18x |
+| `context-bundler` (this repo) | semantic units | 317,151 B / 104,676 tok | 138,319 B / 41,429 tok | 2.29x / 2.53x |
+| `sys1own/shbt-power` (shallow clone; Rust, C, Python) | whole document | 528,023 B / 192,162 tok | 290,919 B / 100,696 tok | 1.82x / 1.91x |
+| `sys1own/shbt-power` | semantic units | 155,252 B / 57,655 tok | 54,287 B / 22,712 tok | 2.86x / 2.54x |
+
+- The semantic-unit target of 2.5x in tokens is met on both repositories. The whole document is not under 90k tokens on `shbt-power` (100.7k): about 160k bytes of it is verbatim source and a 39 KB JSON manifest that are kept byte-exact.
+- `shbt-power` v2 `compile --scaffold-only` passes Gates 1 and 2 (`interface_parity=1.000`, `boundary_recall=1.000`, `untouched_byte_identity=1.000`) and `verify --static-only` exits 0. This run found and fixed a bug where the C/C++ visibility value `priv` was folded into the empty Rust private visibility, changing the interface hash.
+- Mutation corpus: 34 damaged variants of one document (prose, fences, CRLF, BOM, missing header, key aliases, stale hashes, tabs, duplicates and more) recover to the same semantics in 34 of 34 cases (100%), healing is idempotent, and 400 randomly corrupted inputs cause no panic. Adversarial corpus (path traversal, secrets, undeclared crates, contradictory duplicates): 15 of 15 fail closed with exit 3.
+- The recoverable tier only repairs formatting. Text that changes content (for example smart quotes inside a rule) is kept as written, not "healed".
+
+Live run (`deepseek-flash`, 244-line three-module Rust crate `calcflow`, estimated spend about 0.02 USD against a 0.75 USD budget; every call preceded by `--dry-run`):
+
+| Step | LLM calls | Prompt / cached / completion tokens | Est. USD | Result |
+|---|---:|---|---:|---|
+| `pack-ir --dev` | 9 | 4,376 / 1,152 / 4,535 | 0.0062 | 14 units (9 BLU, 5 verbatim), 0 self-check retries; IR 5,506 tokens vs 1,645 raw (0.30x) |
+| `compile` (Mode 1) | 3 | 7,787 / 768 / 1,241 | 0.0033 | Gates 1-5 pass, 3/3 tests, 0 repairs |
+| `apply --patch --heal` (damaged patch) | 1 | 1,115 / 512 / 223 | 0.0004 | Gates 1-5 pass, 3/3 tests; the 4 untouched files compared are byte-identical to the original (`untouched_byte_identity=1.000`) |
+| `sync-ir` (new function in the repository; live, spend line not captured) | 9 projected | projected 3,855 / - / 1,918 | at most 0.0032 projected (cap 0.10) | `@policy` and `@inv` preserved; the new unit added |
+| `seal` then `verify --static-only` | 0 | - | 0 | exit 0; a 1-byte flip in the oracle sidecar gives exit 3 (`oracle/lock violation`) |
+
+- The damaged patch combined prose, a wrapper `cbir` fence, a missing `@end`, the `preconditions:`/`postconditions:`/`logic:` aliases and no unit ids. Strict `apply --patch` refused it with exit 3; `heal` rewrote it to canonical form; `apply --patch --heal` applied it.
+- A first patch that also changed `summarize` to print a median was undone by the repair round, because the locked oracle test asserts the exact summary string. That attempt cost 0.0015 USD and is not counted in the table.
+- On a project this small the distilled IR is larger than the source (0.30x); the format pays off on larger repositories.
+- Sandbox backend: `os:job-object` (host execution with `--allow-host-exec`; no container runtime was used).
 
 ## Limitations
 

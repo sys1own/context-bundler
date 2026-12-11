@@ -9,7 +9,8 @@ use serde::Deserialize;
 
 use context_builder_core::apply::{ApplyOptions, apply, diff_report};
 use context_builder_core::compile::{CompileOptions, LlmSettings, VerifyOptions, compile, verify};
-use context_builder_core::error::{BuilderError, EXIT_OK};
+use context_builder_core::devmode::{heal_path, seal_ir};
+use context_builder_core::error::{BuilderError, EXIT_OK, EXIT_REFUSAL};
 use context_builder_core::sandbox::SandboxMode;
 use context_builder_core::synth::{ModelCfg, ModelRouter};
 use context_bundler_core::llm::providers::{ProviderKind, build_provider};
@@ -69,6 +70,12 @@ enum Commands {
         /// Overwrite --base in place (still staged and swapped atomically)
         #[arg(long)]
         in_place: bool,
+        /// `@patch` overlay file (cbir.v2 IR only) applied to the document before reconciliation
+        #[arg(long, value_name = "FILE")]
+        patch: Option<PathBuf>,
+        /// Accept tolerant-parser repairs and skip blocks that need confirmation instead of refusing
+        #[arg(long)]
+        heal: bool,
     },
     /// Zero-LLM RTCE audit of an existing workspace (Gates 1-5)
     Verify {
@@ -101,6 +108,40 @@ enum Commands {
         compiler_model: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Repair a damaged cbir.v2 document or @patch file into canonical form (deterministic, zero LLM)
+    Heal {
+        /// cbir.v2 `.cbir.md` file, IR directory, or `@patch` file
+        ir: PathBuf,
+        /// Rewrite the file in place instead of printing the canonical text
+        #[arg(short = 'w', long)]
+        write: bool,
+        /// Print the recovery report as JSON (instead of the canonical text)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Canonicalize a cbir.v2 document; refuses input that needs a fail-closed decision
+    Fmt {
+        ir: PathBuf,
+        /// Rewrite the file in place
+        #[arg(short = 'w', long)]
+        write: bool,
+        /// Exit 2 when the file is not already canonical (no output)
+        #[arg(long)]
+        check: bool,
+    },
+    /// Seal a cbir.v2 dev document: record every commitment in `.cbir-state` and switch to `mode=sealed`
+    Seal {
+        ir: PathBuf,
+        /// Output: `.cbir.md` file, `.cbir.zip` archive, or directory
+        #[arg(long)]
+        out: PathBuf,
+        /// Oracle sidecar (`.cbir.oracle`) to verify and carry along
+        #[arg(long)]
+        oracle: Option<PathBuf>,
+        /// Baseline `.cbir-base` to record and carry along
+        #[arg(long)]
+        base: Option<PathBuf>,
     },
     /// Run the newline-delimited JSON-RPC 2.0 stdio MCP server
     Mcp {
@@ -400,6 +441,8 @@ async fn run(cli: Cli) -> Result<i32, BuilderError> {
             allow_lockfile_refresh,
             emit_patch,
             in_place,
+            patch,
+            heal,
         } => {
             reject_repo_local_secrets(&[Path::new("."), ir.parent().unwrap_or(Path::new("."))])?;
             let llm_res = llm_settings_lazy(&common, &ir);
@@ -421,6 +464,8 @@ async fn run(cli: Cli) -> Result<i32, BuilderError> {
                 dry_run: common.dry_run,
                 llm,
                 timeout_secs: 0,
+                patch,
+                heal,
             })
             .await
             .map_err(|e| match (&e, llm_err) {
@@ -443,6 +488,16 @@ async fn run(cli: Cli) -> Result<i32, BuilderError> {
                 outcome.untouched_files,
                 outcome.untouched_byte_identity
             );
+            if let Some(r) = &outcome.reconcile {
+                eprintln!(
+                    "reconcile: untouched={} dirty={} added={} removed={} renamed={}",
+                    r.untouched,
+                    r.dirty,
+                    r.added,
+                    r.removed,
+                    r.renamed.len()
+                );
+            }
             if let Some(c) = &outcome.certificate {
                 print_certificate_summary(c);
             }
@@ -516,6 +571,59 @@ async fn run(cli: Cli) -> Result<i32, BuilderError> {
             }
             Ok(EXIT_OK)
         }
+        Commands::Heal { ir, write, json } => {
+            let out = heal_path(&ir, write, false)?;
+            if json {
+                println!("{}", out.report.to_json());
+            } else if !write {
+                print!("{}", out.text);
+            }
+            eprint!("{}", out.report.human());
+            if write {
+                eprintln!(
+                    "{}",
+                    if out.changed {
+                        "rewritten"
+                    } else {
+                        "already canonical"
+                    }
+                );
+            }
+            Ok(if out.report.fail_closed {
+                EXIT_REFUSAL
+            } else {
+                EXIT_OK
+            })
+        }
+        Commands::Fmt { ir, write, check } => {
+            let out = match heal_path(&ir, write && !check, true) {
+                Ok(o) => o,
+                Err(e) => return Err(e),
+            };
+            if check {
+                return Ok(if out.changed { 2 } else { EXIT_OK });
+            }
+            if !write {
+                print!("{}", out.text);
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Seal {
+            ir,
+            out,
+            oracle,
+            base,
+        } => {
+            let s = seal_ir(&ir, &out, oracle.as_deref(), base.as_deref())?;
+            eprintln!(
+                "sealed {} unit(s): bundle_root={} oracle_lock={} -> {}",
+                s.units,
+                s.bundle_root,
+                s.oracle_lock,
+                s.out.display()
+            );
+            Ok(EXIT_OK)
+        }
         Commands::Mcp {
             ir,
             base,
@@ -573,13 +681,24 @@ async fn run(cli: Cli) -> Result<i32, BuilderError> {
             } else {
                 None
             };
-            let manifest = context_ir::IrPackage::write_zip(
-                &pkg.bundle,
-                &out,
-                pkg.layout,
-                oracle_bytes.as_deref(),
-                base_bytes.as_deref(),
-            )
+            let manifest = if let Some(dev) = pkg.dev.as_deref() {
+                context_ir::IrPackage::write_dev_zip(
+                    &dev.doc,
+                    dev.state.as_ref(),
+                    &out,
+                    pkg.layout,
+                    oracle_bytes.as_deref(),
+                    base_bytes.as_deref(),
+                )
+            } else {
+                context_ir::IrPackage::write_zip(
+                    &pkg.bundle,
+                    &out,
+                    pkg.layout,
+                    oracle_bytes.as_deref(),
+                    base_bytes.as_deref(),
+                )
+            }
             .map_err(context_builder_core::compile::map_package_err)?;
             eprintln!(
                 "packed {} ({:?} layout, bundle_root={}) -> {}",

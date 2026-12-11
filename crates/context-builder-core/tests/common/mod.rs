@@ -153,6 +153,7 @@ pub async fn pack(repo: &Path, out_dir: &Path) -> Packed {
         provider: None,
         model_id: "none".into(),
         encoder: EncoderConfig::for_provider(ProviderKind::Custom, 1.0, 2),
+        dev: None,
         blu_cache_path: Some(out_dir.join("blu.redb")),
     };
     run_pack_ir(run).await.expect("pack-ir");
@@ -470,4 +471,59 @@ mod tests {
 "#,
     );
     w(".gitignore", "target/\n");
+}
+
+/// Zero-LLM `pack-ir --dev` (hashless `cbir.v2`) into `out_dir`; `oracle_external` keeps the oracle in a sidecar.
+pub async fn pack_dev(repo: &Path, out_dir: &Path, oracle_external: bool) -> Packed {
+    std::fs::create_dir_all(out_dir).unwrap();
+    let packed = Packed {
+        ir: out_dir.join("d.cbir.md"),
+        base: out_dir.join("d.cbir-base"),
+        oracle: out_dir.join("d.cbir.oracle"),
+    };
+    let run = PackIrRun {
+        opts: PackIrOptions {
+            target_path: repo.to_path_buf(),
+            cache_dir: Some(out_dir.join("cache")),
+            ..Default::default()
+        },
+        out: packed.ir.clone(),
+        layout: LayoutChoice::Single,
+        with_base: Some(packed.base.clone()),
+        oracle_out: oracle_external.then(|| packed.oracle.clone()),
+        embed_base: false,
+        embed_oracle: false,
+        shard_threshold_tokens: None,
+        no_llm: true,
+        dry_run: false,
+        provider: None,
+        model_id: "none".into(),
+        encoder: EncoderConfig::for_provider(ProviderKind::Custom, 1.0, 2),
+        dev: Some(context_bundler_core::pack_ir::dev_mode::DevPackOptions::default()),
+        blu_cache_path: Some(out_dir.join("blu.redb")),
+    };
+    run_pack_ir(run).await.expect("pack-ir --dev");
+    packed
+}
+
+/// Replace the first line starting with `needle` after the line containing `anchor`.
+pub fn edit_after(text: &str, anchor: &str, needle: &str, f: impl Fn(&str) -> String) -> String {
+    let mut out = Vec::new();
+    let mut armed = false;
+    let mut done = false;
+    for l in text.lines() {
+        if !done && l.contains(anchor) {
+            armed = true;
+        }
+        if armed && !done && l.trim_start().starts_with(needle) {
+            out.push(f(l));
+            done = true;
+            continue;
+        }
+        out.push(l.to_owned());
+    }
+    assert!(done, "anchor `{anchor}` / `{needle}` not found");
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
 }

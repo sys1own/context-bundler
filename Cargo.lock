@@ -407,6 +407,7 @@ name = "context-ir"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "regex",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",

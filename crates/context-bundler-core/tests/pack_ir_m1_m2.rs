@@ -298,6 +298,7 @@ fn base_run(
         provider,
         model_id: "mock".into(),
         encoder: EncoderConfig::for_provider(ProviderKind::Custom, 1.0, 2),
+        dev: None,
         blu_cache_path: Some(out.join("blu.redb")),
     }
 }

@@ -39,6 +39,7 @@ async fn zero_llm_pack_scaffold_and_static_verify_pass_on_a_real_workspace() {
         provider: None,
         model_id: "none".into(),
         encoder: EncoderConfig::for_provider(ProviderKind::Custom, 1.0, 2),
+        dev: None,
         blu_cache_path: Some(work.path().join("blu.redb")),
     })
     .await

@@ -14,9 +14,9 @@ use context_ir::{
 
 use crate::assemble::SENTINEL;
 use crate::compile::{
-    LlmSettings, LoopParams, attach_oracle_from_package, gate_repair_loop, load_package_for_edit,
-    module_file,
+    LlmSettings, LoopParams, attach_oracle_from_package, gate_repair_loop, module_file,
 };
+use crate::devmode::{ReconcileSummary, apply_patch_to_package, load_dev_for_edit, reconcile_into};
 use crate::diff::{DiffReport, UnitChange, diff_bundles, summarize};
 use crate::error::{BuilderError, Result};
 use crate::sandbox::{SandboxMode, resolve_backend};
@@ -43,6 +43,10 @@ pub struct ApplyOptions {
     pub dry_run: bool,
     pub llm: Option<LlmSettings>,
     pub timeout_secs: u64,
+    /// `@patch` overlay file applied to a `cbir.v2` IR before reconciliation.
+    pub patch: Option<PathBuf>,
+    /// Accept tolerant-parser repairs and skip blocks that need confirmation instead of refusing.
+    pub heal: bool,
 }
 
 #[derive(Default)]
@@ -57,6 +61,8 @@ pub struct ApplyOutcome {
     pub certificate: Option<BuildCertificate>,
     pub warnings: Vec<String>,
     pub report: Option<DiffReport>,
+    /// Hashless reconciliation counts for `cbir.v2` edits.
+    pub reconcile: Option<ReconcileSummary>,
 }
 
 /// `context-builder diff`.
@@ -129,8 +135,52 @@ impl Drop for TempFileGuard {
 pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
     let t0 = Instant::now();
     let mut warnings: Vec<String> = Vec::new();
-    let mut pkg = load_package_for_edit(&opts.ir)?;
+    let mut pkg = load_dev_for_edit(&opts.ir, true)?;
+    if let Some(pp) = &opts.patch {
+        let ptext = std::fs::read_to_string(pp)?;
+        let (po, prep) = apply_patch_to_package(&mut pkg, &ptext, opts.heal)?;
+        warnings.push(format!(
+            "patch applied: {} op(s), {} skipped, {} repair(s)",
+            po.applied,
+            po.skipped,
+            prep.healed_nodes + po.diagnostics.len()
+        ));
+        for d in prep.diagnostics.iter().chain(po.diagnostics.iter()) {
+            warnings.push(format!("patch: {d}"));
+        }
+    }
+    if pkg.dev.is_none() && opts.patch.is_some() {
+        return Err(BuilderError::IrValidationFailed(
+            "--patch needs a cbir.v2 IR".to_owned(),
+        ));
+    }
+    if let Some(dev) = pkg.dev.as_deref() {
+        // rebuild the compiler bundle from the (possibly patched) document
+        let out = context_ir::v2::to_bundle(
+            &dev.doc,
+            &context_ir::v2::ToBundleOptions {
+                state: dev.state.as_ref(),
+                baseline: None,
+            },
+        );
+        if out
+            .diagnostics
+            .iter()
+            .any(|d| d.class == context_ir::v2::ErrorClass::FailClosed)
+        {
+            return Err(BuilderError::IrValidationFailed(format!(
+                "IR refused (fail-closed): {}",
+                out.diagnostics
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+        }
+        pkg.bundle = out.bundle;
+    }
     attach_oracle_from_package(&mut pkg, opts.oracle.as_deref())?;
+    let is_dev = pkg.dev.is_some();
     let mut new = pkg.bundle;
     let stored_lock = new.oracle.oracle_lock_blake3.clone();
     for f in &new.oracle.test_files {
@@ -196,8 +246,81 @@ pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
         )
     })?;
     seal_bundle(&mut old);
+    let mut reconcile_summary: Option<ReconcileSummary> = None;
+    if is_dev {
+        let dev = pkg.dev.as_deref().expect("dev package");
+        let rebuilt = context_ir::v2::to_bundle(
+            &dev.doc,
+            &context_ir::v2::ToBundleOptions {
+                state: dev.state.as_ref(),
+                baseline: Some(&old),
+            },
+        );
+        let fmt_diags = |c: context_ir::v2::ErrorClass| -> Vec<String> {
+            dev.report
+                .diagnostics
+                .iter()
+                .chain(rebuilt.diagnostics.iter())
+                .filter(|d| d.class == c)
+                .map(|d| d.to_string())
+                .collect()
+        };
+        let failed = fmt_diags(context_ir::v2::ErrorClass::FailClosed);
+        if !failed.is_empty() {
+            return Err(BuilderError::IrValidationFailed(format!(
+                "IR refused (fail-closed): {}",
+                failed.join("; ")
+            )));
+        }
+        let confirm = fmt_diags(context_ir::v2::ErrorClass::ConfirmRequired);
+        if !confirm.is_empty() {
+            if !opts.heal {
+                return Err(BuilderError::IrValidationFailed(format!(
+                    "IR needs confirmation ({} block(s)): {}; fix them, or pass --heal to skip them",
+                    confirm.len(),
+                    confirm
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )));
+            }
+            for c in confirm {
+                warnings.push(format!("skipped: {c}"));
+            }
+        }
+        for d in dev
+            .report
+            .diagnostics
+            .iter()
+            .chain(rebuilt.diagnostics.iter())
+            .filter(|d| d.class == context_ir::v2::ErrorClass::AutoHealed)
+        {
+            warnings.push(format!("healed: {d}"));
+        }
+        // keep the oracle content attached from the sidecar
+        let attached = new.oracle.test_files.clone();
+        let mut nb = rebuilt.bundle;
+        for f in &mut nb.oracle.test_files {
+            if let Some(a) = attached.iter().find(|a| a.rel_path == f.rel_path) {
+                f.content = a.content.clone();
+                f.blake3 = a.blake3.clone();
+                f.bytes = a.bytes;
+            }
+        }
+        new = nb;
+        seal_bundle(&mut new);
+        let (_r, summary) = reconcile_into(&old, &mut new);
+        reconcile_summary = Some(summary);
+    }
     // oracle policy: an unsealed edit of the locked oracle is re-locked; a re-sealed or forged lock is refused
     if recomputed_lock != old.oracle.oracle_lock_blake3 {
+        if is_dev {
+            return Err(BuilderError::OracleOrLockViolation {
+                what: "the locked oracle differs from the baseline; cbir.v2 documents may not modify @oracle(locked)".to_owned(),
+            });
+        }
         if !stored_lock.is_empty() && stored_lock != old.oracle.oracle_lock_blake3 {
             return Err(BuilderError::OracleOrLockViolation {
                 what: "the oracle was changed and the header lock was altered; only unsealed oracle edits are accepted by apply".to_owned(),
@@ -231,6 +354,7 @@ pub async fn apply(opts: ApplyOptions) -> Result<ApplyOutcome> {
         cone_units: report.cone_units.len(),
         projected_llm_units: report.projected_llm_units,
         warnings: warnings.clone(),
+        reconcile: reconcile_summary.clone(),
         report: Some(report.clone()),
         untouched_byte_identity: 1.0,
         ..Default::default()

@@ -213,7 +213,17 @@ fn mcp_server_speaks_ndjson_keeps_stdout_clean_and_enforces_the_optimistic_lock(
             "read_ir_module",
             "patch_ir_module",
             "compile_dirty_cone",
-            "verify_roundtrip"
+            "verify_roundtrip",
+            "get_ir_overview",
+            "read_ir_unit",
+            "search_ir_contracts",
+            "apply_ir_delta",
+            "add_ir_unit",
+            "set_ir_policy",
+            "heal_and_validate_ir",
+            "preview_dirty_cone",
+            "compile_dev",
+            "seal_ir_package"
         ]
     );
     let bad = ask(

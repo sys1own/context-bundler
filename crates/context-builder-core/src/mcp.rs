@@ -36,7 +36,7 @@ const PATCHABLE_LISTS: &[&str] = &[
     "invariants",
 ];
 
-fn tools() -> Value {
+fn legacy_tools() -> Value {
     json!([
         {"name": "read_ir_module", "description": "Read one IR module (units, BLU specs, module Merkle) by rel_path.",
          "inputSchema": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}},
@@ -49,6 +49,18 @@ fn tools() -> Value {
         {"name": "verify_roundtrip", "description": "Zero-LLM Gates 1-5 audit of a workspace against the IR.",
          "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "static_only": {"type": "boolean"}}, "required": ["target"]}}
     ])
+}
+
+fn tools() -> Value {
+    let mut all: Vec<Value> = legacy_tools().as_array().cloned().unwrap_or_default();
+    for t in &mut all {
+        if let Some(s) = t.get_mut("inputSchema").and_then(Value::as_object_mut) {
+            s.insert("$schema".to_owned(), json!(crate::mcp_dev::SCHEMA_2020_12));
+            s.insert("additionalProperties".to_owned(), json!(false));
+        }
+    }
+    all.extend(crate::mcp_dev::dev_tools());
+    Value::Array(all)
 }
 
 fn write_ir_package(pkg: &IrPackage, b: &CbirBundle) -> Result<()> {
@@ -142,6 +154,12 @@ fn tool_patch(cfg: &McpConfig, args: &Value) -> Result<Value> {
         .as_array()
         .ok_or_else(|| BuilderError::IrValidationFailed("patches must be an array".into()))?;
     let pkg = load_package(&cfg.ir)?;
+    if pkg.dev.is_some() {
+        return Err(BuilderError::IrValidationFailed(
+            "this IR is cbir.v2: edit it with apply_ir_delta, add_ir_unit or set_ir_policy"
+                .to_owned(),
+        ));
+    }
     let mut b = pkg.bundle.clone();
     seal_bundle(&mut b);
     let mi = b
@@ -303,6 +321,9 @@ pub async fn run_stdio(cfg: McpConfig) -> Result<()> {
                     "patch_ir_module" => tool_patch(&cfg, &args),
                     "compile_dirty_cone" => tool_compile(&cfg, &args).await,
                     "verify_roundtrip" => tool_verify(&cfg, &args),
+                    n if crate::mcp_dev::is_dev_tool(n) => {
+                        crate::mcp_dev::call_dev_tool(&cfg, n, &args).await
+                    }
                     other => Err(BuilderError::IrValidationFailed(format!(
                         "unknown tool `{other}`"
                     ))),

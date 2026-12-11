@@ -16,6 +16,7 @@ pub mod jcs;
 pub mod package;
 pub mod parser;
 pub mod schema;
+pub mod v2;
 pub mod validate;
 
 pub use certificate::{BuildCertificate, BuildTelemetry, GateVerdict, GateVerdicts, RtceMetrics};
@@ -37,8 +38,8 @@ pub use package::{
     DEFAULT_EMBEDDED_BASE, DEFAULT_EMBEDDED_ORACLE, DEFAULT_SHARDED_ENTRY, DEFAULT_SINGLE_ENTRY,
     IrPackage, IrSourceKind, MAX_ZIP_DECOMPRESSION_RATIO, MAX_ZIP_ENTRIES,
     MAX_ZIP_UNCOMPRESSED_BYTES, PACKAGE_FORMAT_VERSION, PACKAGE_MANIFEST_NAME, PackageError,
-    PackageManifest, is_zip_path, validate_archive_entry_path, verify_bundle_root_seal,
-    write_atomic,
+    PackageManifest, dev_document_bundle, dev_state_for, is_zip_path, validate_archive_entry_path,
+    verify_bundle_root_seal, write_atomic,
 };
 pub use parser::{ParseOutcome, parse_bundle, parse_bundle_lossy, parse_shard_set};
 pub use schema::*;

@@ -18,6 +18,11 @@ use crate::emit::{ShardedBundle, emit_sharded, emit_single};
 use crate::hash::{bytes_blake3_0x01, seal_bundle};
 use crate::parser::{parse_bundle, parse_shard_set};
 use crate::schema::{CbirBundle, CbirParseDiagnostic, IrLayout};
+use crate::v2::{
+    BundleMode, DevIrDocument, DevLoadOptions, DevPackage, DevState, STATE_ENTRY_NAME,
+    ToBundleOptions, emit_dev, emit_dev_sharded, is_v2_text, load_dev_text, state_path_for_file,
+    to_bundle,
+};
 
 pub const PACKAGE_FORMAT_VERSION: u32 = 1;
 pub const PACKAGE_MANIFEST_NAME: &str = "cbir-package.toml";
@@ -86,6 +91,12 @@ pub struct PackageManifest {
     pub base_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_blake3: Option<String>,
+    /// `cbir.v2` when the entry is a hashless v2 document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Name of the `.cbir-state` sidecar inside the package (v2 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_file: Option<String>,
 }
 
 /// Loaded `cbir.v1` package with resolved sidecars.
@@ -103,6 +114,8 @@ pub struct IrPackage {
     pub embedded_base: Option<Vec<u8>>,
     /// Path on disk to an auto-discovered baseline sidecar (when loaded from a directory).
     pub base_path: Option<PathBuf>,
+    /// Present when the package holds a `cbir.v2` document (the editable dev/sealed form).
+    pub dev: Option<Box<DevPackage>>,
 }
 
 /// Check if a path is a ZIP archive by extension (`.zip` / `.cbir.zip`) or ZIP magic bytes (`PK\x03\x04`).
@@ -301,6 +314,23 @@ impl IrPackage {
     }
 
     pub fn load_with_options(path: &Path, verify_local_seal: bool) -> Result<Self, PackageError> {
+        Self::load_with_dev_options(
+            path,
+            verify_local_seal,
+            DevLoadOptions {
+                verify_sealed: true,
+                allow_confirm: false,
+            },
+        )
+    }
+
+    /// Like [`Self::load_with_options`], with control over how `cbir.v2` documents are verified.
+    /// Sealed `cbir.v2` documents are always verified unless `dev.verify_sealed` is false.
+    pub fn load_with_dev_options(
+        path: &Path,
+        verify_local_seal: bool,
+        dev: DevLoadOptions,
+    ) -> Result<Self, PackageError> {
         let source = Self::detect_source(path)?;
         match &source {
             IrSourceKind::SingleFile(p) => {
@@ -310,6 +340,23 @@ impl IrPackage {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "bundle.cbir.md".to_owned());
                 let text = fs::read_to_string(p)?;
+                if is_v2_text(&text) {
+                    let sp = state_path_for_file(p);
+                    let state_json = read_optional_text(&sp)?;
+                    let (bundle, dp) =
+                        load_dev_text(&text, &display, state_json.as_deref(), Some(sp), dev)?;
+                    return Ok(Self {
+                        source,
+                        layout: IrLayout::Single,
+                        bundle,
+                        manifest: None,
+                        embedded_oracle: None,
+                        oracle_path: None,
+                        embedded_base: None,
+                        base_path: None,
+                        dev: Some(Box::new(dp)),
+                    });
+                }
                 let bundle = parse_bundle(&text, &display).map_err(PackageError::Parse)?;
                 if verify_local_seal {
                     verify_bundle_root_seal(&bundle, None)?;
@@ -323,12 +370,40 @@ impl IrPackage {
                     oracle_path: None,
                     embedded_base: None,
                     base_path: None,
+                    dev: None,
                 })
             }
             IrSourceKind::UnpackedSingleDir { dir, bundle_path } => {
                 check_not_symlink(bundle_path)?;
                 let manifest = load_optional_dir_manifest(dir)?;
                 let text = fs::read_to_string(bundle_path)?;
+                if is_v2_text(&text) {
+                    let sp = dir.join(STATE_ENTRY_NAME);
+                    let state_json = read_optional_text(&sp)?;
+                    let (bundle, dp) = load_dev_text(
+                        &text,
+                        DEFAULT_SINGLE_ENTRY,
+                        state_json.as_deref(),
+                        Some(sp),
+                        dev,
+                    )?;
+                    if verify_local_seal && dp.doc.mode == BundleMode::Sealed {
+                        verify_bundle_root_seal(&bundle, manifest.as_ref())?;
+                    }
+                    let (oracle_path, base_path) =
+                        discover_dir_sidecars(dir, manifest.as_ref(), verify_local_seal)?;
+                    return Ok(Self {
+                        source,
+                        layout: IrLayout::Single,
+                        bundle,
+                        manifest,
+                        embedded_oracle: None,
+                        oracle_path,
+                        embedded_base: None,
+                        base_path,
+                        dev: Some(Box::new(dp)),
+                    });
+                }
                 let bundle =
                     parse_bundle(&text, DEFAULT_SINGLE_ENTRY).map_err(PackageError::Parse)?;
                 if verify_local_seal {
@@ -345,6 +420,7 @@ impl IrPackage {
                     oracle_path,
                     embedded_base: None,
                     base_path,
+                    dev: None,
                 })
             }
             IrSourceKind::ShardedDir { dir, index_path } => {
@@ -363,6 +439,35 @@ impl IrPackage {
                     let text = fs::read_to_string(&full)?;
                     shards.push((rel, text));
                 }
+                if index_is_v2(&index_text) {
+                    let text: String = shards.iter().map(|(_, t)| t.as_str()).collect();
+                    let sp = dir.join(STATE_ENTRY_NAME);
+                    let state_json = read_optional_text(&sp)?;
+                    let (bundle, mut dp) = load_dev_text(
+                        &text,
+                        DEFAULT_SHARDED_ENTRY,
+                        state_json.as_deref(),
+                        Some(sp),
+                        dev,
+                    )?;
+                    dp.text = text;
+                    if verify_local_seal && dp.doc.mode == BundleMode::Sealed {
+                        verify_bundle_root_seal(&bundle, manifest.as_ref())?;
+                    }
+                    let (oracle_path, base_path) =
+                        discover_dir_sidecars(dir, manifest.as_ref(), verify_local_seal)?;
+                    return Ok(Self {
+                        source,
+                        layout: IrLayout::Sharded,
+                        bundle,
+                        manifest,
+                        embedded_oracle: None,
+                        oracle_path,
+                        embedded_base: None,
+                        base_path,
+                        dev: Some(Box::new(dp)),
+                    });
+                }
                 let bundle = parse_shard_set(&index_text, &shards, DEFAULT_SHARDED_ENTRY)
                     .map_err(PackageError::Parse)?;
                 if verify_local_seal {
@@ -379,13 +484,14 @@ impl IrPackage {
                     oracle_path,
                     embedded_base: None,
                     base_path,
+                    dev: None,
                 })
             }
-            IrSourceKind::ZipArchive(zip_path) => Self::load_zip(zip_path),
+            IrSourceKind::ZipArchive(zip_path) => Self::load_zip(zip_path, dev),
         }
     }
 
-    fn load_zip(zip_path: &Path) -> Result<Self, PackageError> {
+    fn load_zip(zip_path: &Path, dev_opts: DevLoadOptions) -> Result<Self, PackageError> {
         check_not_symlink(zip_path)?;
         let raw_bytes = fs::read(zip_path)?;
         let cursor = Cursor::new(raw_bytes);
@@ -477,51 +583,120 @@ impl IrPackage {
             )));
         }
 
-        let bundle = match manifest.layout {
-            IrLayout::Single => {
-                let b = entries.get(&manifest.entry).ok_or_else(|| {
-                    PackageError::InvalidManifest(format!(
-                        "ZIP archive is missing entry `{}`",
-                        manifest.entry
-                    ))
-                })?;
-                let text = std::str::from_utf8(b).map_err(|e| {
-                    PackageError::InvalidManifest(format!(
-                        "entry `{}` is not valid UTF-8: {e}",
-                        manifest.entry
-                    ))
-                })?;
-                parse_bundle(text, &manifest.entry).map_err(PackageError::Parse)?
-            }
-            IrLayout::Sharded => {
-                let idx_bytes = entries.get(&manifest.entry).ok_or_else(|| {
-                    PackageError::InvalidManifest(format!(
-                        "ZIP archive is missing sharded index `{}`",
-                        manifest.entry
-                    ))
-                })?;
-                let idx_text = std::str::from_utf8(idx_bytes).map_err(|e| {
-                    PackageError::InvalidManifest(format!(
-                        "index `{}` is not valid UTF-8: {e}",
-                        manifest.entry
-                    ))
-                })?;
-                let shard_paths = extract_index_shard_paths(idx_text)?;
-                let mut shards = Vec::with_capacity(shard_paths.len());
-                for rel in shard_paths {
-                    validate_archive_entry_path(&rel)?;
-                    let sb = entries.get(&rel).ok_or_else(|| {
+        let is_v2 = manifest.schema.as_deref() == Some("cbir.v2");
+        let (bundle, dev) = if is_v2 {
+            let text = match manifest.layout {
+                IrLayout::Single => {
+                    let b = entries.get(&manifest.entry).ok_or_else(|| {
                         PackageError::InvalidManifest(format!(
-                            "ZIP archive is missing shard `{rel}`"
+                            "ZIP archive is missing entry `{}`",
+                            manifest.entry
                         ))
                     })?;
-                    let st = std::str::from_utf8(sb).map_err(|e| {
-                        PackageError::InvalidManifest(format!("shard `{rel}` is not UTF-8: {e}"))
-                    })?;
-                    shards.push((rel, st.to_owned()));
+                    String::from_utf8(b.clone()).map_err(|e| {
+                        PackageError::InvalidManifest(format!(
+                            "entry `{}` is not valid UTF-8: {e}",
+                            manifest.entry
+                        ))
+                    })?
                 }
-                parse_shard_set(idx_text, &shards, &manifest.entry).map_err(PackageError::Parse)?
-            }
+                IrLayout::Sharded => {
+                    let idx_bytes = entries.get(&manifest.entry).ok_or_else(|| {
+                        PackageError::InvalidManifest(format!(
+                            "ZIP archive is missing sharded index `{}`",
+                            manifest.entry
+                        ))
+                    })?;
+                    let idx_text = std::str::from_utf8(idx_bytes).map_err(|e| {
+                        PackageError::InvalidManifest(format!("index is not valid UTF-8: {e}"))
+                    })?;
+                    let mut all = String::new();
+                    for rel in extract_index_shard_paths(idx_text)? {
+                        validate_archive_entry_path(&rel)?;
+                        let sb = entries.get(&rel).ok_or_else(|| {
+                            PackageError::InvalidManifest(format!(
+                                "ZIP archive is missing shard `{rel}`"
+                            ))
+                        })?;
+                        all.push_str(std::str::from_utf8(sb).map_err(|e| {
+                            PackageError::InvalidManifest(format!(
+                                "shard `{rel}` is not UTF-8: {e}"
+                            ))
+                        })?);
+                    }
+                    all
+                }
+            };
+            let state_name = manifest
+                .state_file
+                .clone()
+                .unwrap_or_else(|| STATE_ENTRY_NAME.to_owned());
+            validate_archive_entry_path(&state_name)?;
+            let state_json = match entries.get(&state_name) {
+                Some(b) => Some(String::from_utf8(b.clone()).map_err(|e| {
+                    PackageError::InvalidManifest(format!("`{state_name}` is not UTF-8: {e}"))
+                })?),
+                None => None,
+            };
+            let (b, dp) = load_dev_text(
+                &text,
+                &manifest.entry,
+                state_json.as_deref(),
+                None,
+                dev_opts,
+            )?;
+            (b, Some(Box::new(dp)))
+        } else {
+            let bundle = match manifest.layout {
+                IrLayout::Single => {
+                    let b = entries.get(&manifest.entry).ok_or_else(|| {
+                        PackageError::InvalidManifest(format!(
+                            "ZIP archive is missing entry `{}`",
+                            manifest.entry
+                        ))
+                    })?;
+                    let text = std::str::from_utf8(b).map_err(|e| {
+                        PackageError::InvalidManifest(format!(
+                            "entry `{}` is not valid UTF-8: {e}",
+                            manifest.entry
+                        ))
+                    })?;
+                    parse_bundle(text, &manifest.entry).map_err(PackageError::Parse)?
+                }
+                IrLayout::Sharded => {
+                    let idx_bytes = entries.get(&manifest.entry).ok_or_else(|| {
+                        PackageError::InvalidManifest(format!(
+                            "ZIP archive is missing sharded index `{}`",
+                            manifest.entry
+                        ))
+                    })?;
+                    let idx_text = std::str::from_utf8(idx_bytes).map_err(|e| {
+                        PackageError::InvalidManifest(format!(
+                            "index `{}` is not valid UTF-8: {e}",
+                            manifest.entry
+                        ))
+                    })?;
+                    let shard_paths = extract_index_shard_paths(idx_text)?;
+                    let mut shards = Vec::with_capacity(shard_paths.len());
+                    for rel in shard_paths {
+                        validate_archive_entry_path(&rel)?;
+                        let sb = entries.get(&rel).ok_or_else(|| {
+                            PackageError::InvalidManifest(format!(
+                                "ZIP archive is missing shard `{rel}`"
+                            ))
+                        })?;
+                        let st = std::str::from_utf8(sb).map_err(|e| {
+                            PackageError::InvalidManifest(format!(
+                                "shard `{rel}` is not UTF-8: {e}"
+                            ))
+                        })?;
+                        shards.push((rel, st.to_owned()));
+                    }
+                    parse_shard_set(idx_text, &shards, &manifest.entry)
+                        .map_err(PackageError::Parse)?
+                }
+            };
+            (bundle, None)
         };
 
         // Fail-closed 0x0C & manifest 0x0B verification.
@@ -575,6 +750,7 @@ impl IrPackage {
             oracle_path: None,
             embedded_base,
             base_path: None,
+            dev,
         })
     }
 
@@ -651,6 +827,8 @@ impl IrPackage {
             oracle_lock_blake3,
             base_file,
             base_blake3,
+            schema: None,
+            state_file: None,
         };
         let manifest_toml = format!(
             "{}\n",
@@ -663,22 +841,7 @@ impl IrPackage {
             (manifest_toml.into_bytes(), CompressionMethod::Deflated),
         );
 
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut writer = ZipWriter::new(&mut cursor);
-            // BTreeMap guarantees strict lexicographic order.
-            for (name, (bytes, method)) in &files {
-                let opts = fixed_zip_options(*method);
-                writer
-                    .start_file(name, opts)
-                    .map_err(|e| PackageError::Io(std::io::Error::other(e.to_string())))?;
-                writer.write_all(bytes)?;
-            }
-            writer
-                .finish()
-                .map_err(|e| PackageError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        write_atomic(dest, cursor.get_ref())?;
+        zip_files(&files, dest)?;
         Ok(manifest)
     }
 
@@ -717,6 +880,8 @@ impl IrPackage {
             oracle_lock_blake3,
             base_file,
             base_blake3,
+            schema: None,
+            state_file: None,
         };
         let manifest_toml = format!(
             "{}\n",
@@ -728,24 +893,254 @@ impl IrPackage {
         Ok((sb, manifest))
     }
 
-    /// Extract and validate a `.cbir.zip` archive into an editable directory.
-    pub fn unpack_zip(zip_path: &Path, out_dir: &Path) -> Result<Self, PackageError> {
-        let pkg = Self::load_zip(zip_path)?;
-        fs::create_dir_all(out_dir)?;
+    /// Write a `cbir.v2` document as a single file plus its `.cbir-state` sidecar.
+    pub fn write_dev_file(
+        doc: &DevIrDocument,
+        state: Option<&DevState>,
+        dest: &Path,
+    ) -> Result<(), PackageError> {
+        write_atomic(dest, emit_dev(doc).as_bytes())?;
+        if let Some(st) = state {
+            write_atomic(&state_path_for_file(dest), st.to_json().as_bytes())?;
+        }
+        Ok(())
+    }
 
-        match pkg.layout {
+    /// Deterministic `.cbir.zip` holding a `cbir.v2` document (plus optional state/oracle/base).
+    pub fn write_dev_zip(
+        doc: &DevIrDocument,
+        state: Option<&DevState>,
+        dest: &Path,
+        internal_layout: IrLayout,
+        oracle_bytes: Option<&[u8]>,
+        base_bytes: Option<&[u8]>,
+    ) -> Result<PackageManifest, PackageError> {
+        let bundle = dev_document_bundle(doc, state);
+        let mut files: BTreeMap<String, (Vec<u8>, CompressionMethod)> = BTreeMap::new();
+        let entry = match internal_layout {
             IrLayout::Single => {
-                let text = emit_single(&pkg.bundle);
-                write_atomic(&out_dir.join(DEFAULT_SINGLE_ENTRY), text.as_bytes())?;
+                files.insert(
+                    DEFAULT_SINGLE_ENTRY.to_owned(),
+                    (emit_dev(doc).into_bytes(), CompressionMethod::Deflated),
+                );
+                DEFAULT_SINGLE_ENTRY.to_owned()
             }
             IrLayout::Sharded => {
-                let sb = emit_sharded(&pkg.bundle);
-                write_atomic(
-                    &out_dir.join(DEFAULT_SHARDED_ENTRY),
-                    sb.index_toml.as_bytes(),
-                )?;
-                for (rel, content) in &sb.shards {
-                    write_atomic(&out_dir.join(rel), content.as_bytes())?;
+                let sh = emit_dev_sharded(doc);
+                files.insert(
+                    DEFAULT_SHARDED_ENTRY.to_owned(),
+                    (sh.index_toml.into_bytes(), CompressionMethod::Deflated),
+                );
+                for (rel, text) in sh.shards {
+                    validate_archive_entry_path(&rel)?;
+                    files.insert(rel, (text.into_bytes(), CompressionMethod::Deflated));
+                }
+                DEFAULT_SHARDED_ENTRY.to_owned()
+            }
+        };
+        let state_file = state.map(|st| {
+            files.insert(
+                STATE_ENTRY_NAME.to_owned(),
+                (st.to_json().into_bytes(), CompressionMethod::Deflated),
+            );
+            STATE_ENTRY_NAME.to_owned()
+        });
+        let (oracle_file, oracle_lock_blake3) = match oracle_bytes {
+            Some(ob) => {
+                files.insert(
+                    DEFAULT_EMBEDDED_ORACLE.to_owned(),
+                    (ob.to_vec(), CompressionMethod::Deflated),
+                );
+                (
+                    Some(DEFAULT_EMBEDDED_ORACLE.to_owned()),
+                    Some(bundle.oracle.oracle_lock_blake3.clone()),
+                )
+            }
+            None => (None, None),
+        };
+        let (base_file, base_blake3) = match base_bytes {
+            Some(bb) => {
+                files.insert(
+                    DEFAULT_EMBEDDED_BASE.to_owned(),
+                    (bb.to_vec(), CompressionMethod::Stored),
+                );
+                (
+                    Some(DEFAULT_EMBEDDED_BASE.to_owned()),
+                    Some(bytes_blake3_0x01(bb)),
+                )
+            }
+            None => (None, None),
+        };
+        let manifest = PackageManifest {
+            format_version: PACKAGE_FORMAT_VERSION,
+            layout: internal_layout,
+            entry,
+            bundle_root_blake3: bundle.header.bundle_root_blake3.clone(),
+            oracle_file,
+            oracle_lock_blake3,
+            base_file,
+            base_blake3,
+            schema: Some("cbir.v2".to_owned()),
+            state_file,
+        };
+        files.insert(
+            PACKAGE_MANIFEST_NAME.to_owned(),
+            (
+                manifest_toml(&manifest)?.into_bytes(),
+                CompressionMethod::Deflated,
+            ),
+        );
+        zip_files(&files, dest)?;
+        Ok(manifest)
+    }
+
+    /// Write a `cbir.v2` document as a directory (`bundle.cbir.md` or sharded) with its manifest and state.
+    pub fn write_dev_dir(
+        doc: &DevIrDocument,
+        state: Option<&DevState>,
+        dest: &Path,
+        layout: IrLayout,
+        oracle_file: Option<String>,
+        base_file: Option<String>,
+        base_blake3: Option<String>,
+    ) -> Result<PackageManifest, PackageError> {
+        let bundle = dev_document_bundle(doc, state);
+        fs::create_dir_all(dest)?;
+        let entry = match layout {
+            IrLayout::Single => {
+                write_atomic(&dest.join(DEFAULT_SINGLE_ENTRY), emit_dev(doc).as_bytes())?;
+                DEFAULT_SINGLE_ENTRY.to_owned()
+            }
+            IrLayout::Sharded => {
+                let sh = emit_dev_sharded(doc);
+                write_atomic(&dest.join(DEFAULT_SHARDED_ENTRY), sh.index_toml.as_bytes())?;
+                for (rel, text) in &sh.shards {
+                    validate_archive_entry_path(rel)?;
+                    write_atomic(&dest.join(rel), text.as_bytes())?;
+                }
+                DEFAULT_SHARDED_ENTRY.to_owned()
+            }
+        };
+        let state_file = match state {
+            Some(st) => {
+                write_atomic(&dest.join(STATE_ENTRY_NAME), st.to_json().as_bytes())?;
+                Some(STATE_ENTRY_NAME.to_owned())
+            }
+            None => None,
+        };
+        let oracle_lock_blake3 = oracle_file
+            .as_ref()
+            .map(|_| bundle.oracle.oracle_lock_blake3.clone());
+        let manifest = PackageManifest {
+            format_version: PACKAGE_FORMAT_VERSION,
+            layout,
+            entry,
+            bundle_root_blake3: bundle.header.bundle_root_blake3.clone(),
+            oracle_file,
+            oracle_lock_blake3,
+            base_file,
+            base_blake3,
+            schema: Some("cbir.v2".to_owned()),
+            state_file,
+        };
+        write_atomic(
+            &dest.join(PACKAGE_MANIFEST_NAME),
+            manifest_toml(&manifest)?.as_bytes(),
+        )?;
+        Ok(manifest)
+    }
+
+    /// Write a `cbir.v2` document where `out` points: `.zip` archive, directory, or single file
+    /// (plus its `.cbir-state` sidecar). Oracle/base bytes are embedded for zips and directories.
+    pub fn write_dev_auto(
+        doc: &DevIrDocument,
+        state: Option<&DevState>,
+        out: &Path,
+        layout: IrLayout,
+        oracle_bytes: Option<&[u8]>,
+        base_bytes: Option<&[u8]>,
+    ) -> Result<(), PackageError> {
+        let name = out
+            .file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if name.ends_with(".zip") {
+            Self::write_dev_zip(doc, state, out, layout, oracle_bytes, base_bytes)?;
+        } else if out.is_dir() || (!name.ends_with(".md") && out.extension().is_none()) {
+            Self::write_dev_dir(
+                doc,
+                state,
+                out,
+                layout,
+                oracle_bytes.map(|_| DEFAULT_EMBEDDED_ORACLE.to_owned()),
+                base_bytes.map(|_| DEFAULT_EMBEDDED_BASE.to_owned()),
+                base_bytes.map(bytes_blake3_0x01),
+            )?;
+            if let Some(b) = oracle_bytes {
+                write_atomic(&out.join(DEFAULT_EMBEDDED_ORACLE), b)?;
+            }
+            if let Some(b) = base_bytes {
+                write_atomic(&out.join(DEFAULT_EMBEDDED_BASE), b)?;
+            }
+        } else {
+            Self::write_dev_file(doc, state, out)?;
+        }
+        Ok(())
+    }
+
+    /// The v2 document inside a loaded package, if any.
+    pub fn dev_doc(&self) -> Option<&DevIrDocument> {
+        self.dev.as_deref().map(|d| &d.doc)
+    }
+
+    /// Extract and validate a `.cbir.zip` archive into an editable directory.
+    pub fn unpack_zip(zip_path: &Path, out_dir: &Path) -> Result<Self, PackageError> {
+        let pkg = Self::load_zip(
+            zip_path,
+            DevLoadOptions {
+                verify_sealed: true,
+                allow_confirm: true,
+            },
+        )?;
+        fs::create_dir_all(out_dir)?;
+
+        if let Some(dp) = pkg.dev.as_deref() {
+            match pkg.layout {
+                IrLayout::Single => {
+                    write_atomic(
+                        &out_dir.join(DEFAULT_SINGLE_ENTRY),
+                        emit_dev(&dp.doc).as_bytes(),
+                    )?;
+                }
+                IrLayout::Sharded => {
+                    let sh = emit_dev_sharded(&dp.doc);
+                    write_atomic(
+                        &out_dir.join(DEFAULT_SHARDED_ENTRY),
+                        sh.index_toml.as_bytes(),
+                    )?;
+                    for (rel, text) in &sh.shards {
+                        write_atomic(&out_dir.join(rel), text.as_bytes())?;
+                    }
+                }
+            }
+            if let Some(st) = &dp.state {
+                write_atomic(&out_dir.join(STATE_ENTRY_NAME), st.to_json().as_bytes())?;
+            }
+        } else {
+            match pkg.layout {
+                IrLayout::Single => {
+                    let text = emit_single(&pkg.bundle);
+                    write_atomic(&out_dir.join(DEFAULT_SINGLE_ENTRY), text.as_bytes())?;
+                }
+                IrLayout::Sharded => {
+                    let sb = emit_sharded(&pkg.bundle);
+                    write_atomic(
+                        &out_dir.join(DEFAULT_SHARDED_ENTRY),
+                        sb.index_toml.as_bytes(),
+                    )?;
+                    for (rel, content) in &sb.shards {
+                        write_atomic(&out_dir.join(rel), content.as_bytes())?;
+                    }
                 }
             }
         }
@@ -779,6 +1174,72 @@ impl IrPackage {
         }
         Ok(pkg)
     }
+}
+
+/// Deterministic zip of `files` (lexicographic order, fixed timestamps).
+fn zip_files(
+    files: &BTreeMap<String, (Vec<u8>, CompressionMethod)>,
+    dest: &Path,
+) -> Result<(), PackageError> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        for (name, (bytes, method)) in files {
+            let opts = fixed_zip_options(*method);
+            writer
+                .start_file(name, opts)
+                .map_err(|e| PackageError::Io(std::io::Error::other(e.to_string())))?;
+            writer.write_all(bytes)?;
+        }
+        writer
+            .finish()
+            .map_err(|e| PackageError::Io(std::io::Error::other(e.to_string())))?;
+    }
+    write_atomic(dest, cursor.get_ref())
+}
+
+fn manifest_toml(m: &PackageManifest) -> Result<String, PackageError> {
+    Ok(format!(
+        "{}\n",
+        toml::to_string(m)
+            .map_err(|e| PackageError::InvalidManifest(e.to_string()))?
+            .trim_end_matches('\n')
+    ))
+}
+
+/// Compiler-facing bundle of a `cbir.v2` document (sealed hashes recomputed).
+pub fn dev_document_bundle(doc: &DevIrDocument, state: Option<&DevState>) -> CbirBundle {
+    let out = to_bundle(
+        doc,
+        &ToBundleOptions {
+            state,
+            baseline: None,
+        },
+    );
+    let mut b = out.bundle;
+    seal_bundle(&mut b);
+    b
+}
+
+/// Sidecar (`.cbir-state`) JSON of a document sealed or snapshotted right now.
+pub fn dev_state_for(doc: &DevIrDocument, base_blake3: Option<String>) -> DevState {
+    let b = dev_document_bundle(doc, None);
+    DevState::from_bundle(&b, doc.mode, base_blake3)
+}
+
+fn read_optional_text(p: &Path) -> Result<Option<String>, PackageError> {
+    if !p.exists() {
+        return Ok(None);
+    }
+    check_not_symlink(p)?;
+    Ok(Some(fs::read_to_string(p)?))
+}
+
+/// `true` when a sharded index declares `schema_version = "cbir.v2"`.
+fn index_is_v2(index_toml: &str) -> bool {
+    index_toml
+        .lines()
+        .any(|l| l.trim().replace(' ', "") == "schema_version=\"cbir.v2\"")
 }
 
 fn load_optional_dir_manifest(dir: &Path) -> Result<Option<PackageManifest>, PackageError> {

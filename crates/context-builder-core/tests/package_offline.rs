@@ -43,6 +43,7 @@ fn make_run(
         provider: None,
         model_id: "none".into(),
         encoder: EncoderConfig::for_provider(ProviderKind::Custom, 1.0, 2),
+        dev: None,
         blu_cache_path: None,
     }
 }

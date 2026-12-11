@@ -84,6 +84,15 @@ enum Commands {
         #[command(flatten)]
         args: PackIrArgs,
     },
+    /// Re-scan a repository and 3-way merge it into an existing editable `cbir.v2` IR (human intent is preserved)
+    #[command(name = "sync-ir")]
+    SyncIr {
+        /// Repository to scan
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        args: SyncIrArgs,
+    },
     /// Run a zero-dependency newline-delimited JSON-RPC 2.0 stdio MCP server
     Mcp {
         #[arg(default_value = ".")]
@@ -270,6 +279,7 @@ async fn run(cli: Cli) -> context_bundler_core::error::Result<i32> {
     match cli.command {
         Some(Commands::Bundle { path, args }) => run_bundle(path, args).await,
         Some(Commands::PackIr { path, args }) => run_pack_ir_cmd(path, args).await,
+        Some(Commands::SyncIr { path, args }) => run_sync_ir_cmd(path, args).await,
         Some(Commands::Check {
             path,
             manifest,
@@ -681,6 +691,274 @@ struct PackIrArgs {
     /// Override external cache directory
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+
+    /// Dev-mode: emit the hashless, compact, editable `cbir.v2` IR (never prunes units; stays compilable)
+    #[arg(long)]
+    dev: bool,
+
+    /// With --dev: IR text format (`cbir2` hashless v2 or `cbir1` sealed v1)
+    #[arg(long, value_enum, default_value_t = DevFormatArg::Cbir2, requires = "dev")]
+    format: DevFormatArg,
+
+    /// With --dev: record an execution profile as `@profile <NAME>`
+    #[arg(long, value_name = "NAME", requires = "dev")]
+    profile: Option<String>,
+
+    /// With --dev: include the self-describing `@primer` micro-header (default)
+    #[arg(long, requires = "dev", conflicts_with = "no_primer")]
+    include_primer: bool,
+
+    /// With --dev: omit the `@primer` micro-header
+    #[arg(long, requires = "dev")]
+    no_primer: bool,
+
+    /// With --dev --format cbir1 --layout single: blank the derived per-unit hashes (v2 is always hashless)
+    #[arg(long, requires = "dev")]
+    strip_hashes: bool,
+
+    /// With --dev: merge a human overlay (`@policy`, `@glossary`, `@inv`, `@profile`, `@target`, `@ext`) into the output
+    #[arg(long, value_name = "FILE", requires = "dev")]
+    overlay: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum DevFormatArg {
+    Cbir2,
+    Cbir1,
+}
+
+#[derive(Debug, Clone, Args)]
+struct SyncIrArgs {
+    /// Existing `cbir.v2` IR (`.cbir.md`, sharded directory or `.cbir.zip`) to update
+    #[arg(long, value_name = "IR")]
+    ir: PathBuf,
+
+    /// Output path (defaults to rewriting --ir in place)
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// `.cbir-base` baseline of the last sync (default: the sidecar next to --ir, else the `.cbir-state` fingerprints)
+    #[arg(long, value_name = "FILE")]
+    base: Option<PathBuf>,
+
+    /// Write the refreshed `.cbir-base` baseline here (default: overwrite the baseline that was used)
+    #[arg(long, value_name = "FILE")]
+    with_base: Option<PathBuf>,
+
+    /// Write the refreshed oracle sidecar here (needed when the IR keeps its oracle out of band)
+    #[arg(long, value_name = "FILE")]
+    oracle_out: Option<PathBuf>,
+
+    /// Zero-LLM encoding for new or changed units (deterministic outlines)
+    #[arg(long)]
+    no_llm: bool,
+
+    #[arg(long)]
+    encoder_provider: Option<String>,
+
+    #[arg(long)]
+    encoder_model: Option<String>,
+
+    #[arg(long)]
+    base_url: Option<String>,
+
+    #[arg(long)]
+    api_key_env: Option<String>,
+
+    /// Print projected encoder cost for the changed units; make no network calls and write nothing
+    #[arg(long)]
+    dry_run: bool,
+
+    #[arg(long, default_value_t = 1.0)]
+    max_cost_usd: f64,
+
+    #[arg(long, default_value_t = 6)]
+    max_concurrency: usize,
+
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+async fn run_sync_ir_cmd(
+    path: PathBuf,
+    args: SyncIrArgs,
+) -> context_bundler_core::error::Result<i32> {
+    use context_bundler_core::error::ContextBundlerError as E;
+    use context_bundler_core::pack_ir::sidecar::BaseSidecar;
+    use context_ir::v2::{
+        BundleMode, DevState, fingerprints_of_bundle, fingerprints_of_state, sync_documents,
+    };
+    use context_ir::{IrLayout, IrPackage, bytes_blake3_0x01};
+
+    let io = |e: context_ir::PackageError| E::InvalidConfig(e.to_string());
+    let prev = IrPackage::load_for_edit(&args.ir).map_err(io)?;
+    let prev_dev = prev.dev.as_deref().ok_or_else(|| {
+        E::InvalidConfig(
+            "sync-ir needs a cbir.v2 IR (create one with `pack-ir --dev`); the input is cbir.v1"
+                .into(),
+        )
+    })?;
+    if prev_dev.doc.mode == BundleMode::Sealed {
+        return Err(E::InvalidConfig(
+            "the IR is sealed (immutable); sync-ir only updates mode=dev documents".into(),
+        ));
+    }
+
+    // 1. baseline fingerprints of the last sync
+    let base_candidate: Option<PathBuf> = args
+        .base
+        .clone()
+        .or_else(|| prev.base_path.clone())
+        .or_else(|| {
+            let stem = args.ir.file_name()?.to_string_lossy().into_owned();
+            let stem = stem
+                .strip_suffix(".cbir.md")
+                .or_else(|| stem.strip_suffix(".md"))
+                .unwrap_or(&stem)
+                .to_owned();
+            let p = args.ir.with_file_name(format!("{stem}.cbir-base"));
+            p.exists().then_some(p)
+        });
+    let base_fp = if let Some(bp) = base_candidate.as_ref().filter(|p| p.exists()) {
+        let sc = BaseSidecar::open(bp)?;
+        let text = sc
+            .baseline_ir()
+            .ok_or_else(|| E::InvalidConfig(format!("`{}` holds no baseline IR", bp.display())))?;
+        let b = context_ir::parse_bundle(&text, "baseline").map_err(|d| {
+            E::InvalidConfig(format!(
+                "baseline IR is invalid ({} diagnostic(s))",
+                d.len()
+            ))
+        })?;
+        fingerprints_of_bundle(&b)
+    } else if let Some(st) = &prev_dev.state {
+        fingerprints_of_state(st)
+    } else {
+        return Err(E::InvalidConfig(
+            "no baseline for the 3-way merge: pass --base <FILE.cbir-base> or keep the `.cbir-state` next to the IR".into(),
+        ));
+    };
+
+    // 2. fresh scan of the repository (into a private temp dir, never inside the repo)
+    let tmp = std::env::temp_dir().join(format!(
+        "cbir-sync-{}-{}",
+        std::process::id(),
+        bytes_blake3_0x01(args.ir.to_string_lossy().as_bytes())[..8].to_owned()
+    ));
+    std::fs::create_dir_all(&tmp)?;
+    let fresh_ir = tmp.join("fresh.cbir.md");
+    let fresh_base = tmp.join("fresh.cbir-base");
+    let fresh_oracle = tmp.join("fresh.cbir.oracle");
+    let oracle_external = prev.embedded_oracle.is_some()
+        || prev.oracle_path.is_some()
+        || args.oracle_out.is_some()
+        || (!prev_dev.doc.oracle.files.is_empty()
+            && prev_dev
+                .doc
+                .oracle
+                .files
+                .iter()
+                .all(|f| f.content.is_none()));
+    let pack_args = PackIrArgs {
+        out: Some(fresh_ir.clone()),
+        layout: LayoutArg::Single,
+        with_base: Some(fresh_base.clone()),
+        embed_base: false,
+        oracle_out: oracle_external.then(|| fresh_oracle.clone()),
+        embed_oracle: false,
+        no_llm: args.no_llm,
+        encoder_provider: args.encoder_provider.clone(),
+        encoder_model: args.encoder_model.clone(),
+        base_url: args.base_url.clone(),
+        api_key_env: args.api_key_env.clone(),
+        verify_encode: false,
+        dry_run: args.dry_run,
+        max_cost_usd: args.max_cost_usd,
+        max_concurrency: args.max_concurrency,
+        cache_dir: args.cache_dir.clone(),
+        dev: true,
+        format: DevFormatArg::Cbir2,
+        profile: None,
+        include_primer: false,
+        no_primer: !prev_dev.doc.primer,
+        strip_hashes: true,
+        overlay: None,
+    };
+    let code = run_pack_ir_cmd(path, pack_args).await?;
+    if args.dry_run || code != 0 {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(code);
+    }
+    let fresh = IrPackage::load_for_edit(&fresh_ir).map_err(io)?;
+    let fresh_dev = fresh
+        .dev
+        .as_deref()
+        .ok_or_else(|| E::InvalidConfig("fresh scan did not produce a cbir.v2 document".into()))?;
+
+    // 3. 3-way merge
+    let (mut merged, rep) = sync_documents(&base_fp, &prev_dev.doc, &fresh_dev.doc);
+    merged.mode = BundleMode::Dev;
+
+    // 4. refreshed baseline and oracle sidecars
+    let base_bytes = std::fs::read(&fresh_base)?;
+    let oracle_bytes = if oracle_external {
+        Some(std::fs::read(&fresh_oracle)?)
+    } else {
+        None
+    };
+    let out = args.out.clone().unwrap_or_else(|| args.ir.clone());
+    let layout = prev.layout;
+    let state: DevState = context_ir::dev_state_for(&merged, Some(bytes_blake3_0x01(&base_bytes)));
+    IrPackage::write_dev_auto(
+        &merged,
+        Some(&state),
+        &out,
+        match layout {
+            IrLayout::Single => IrLayout::Single,
+            IrLayout::Sharded => IrLayout::Sharded,
+        },
+        oracle_bytes.as_deref().filter(|_| {
+            out.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                || out.is_dir()
+        }),
+        base_bytes_if_embedded(&out, &base_bytes),
+    )
+    .map_err(io)?;
+    let base_dest = args.with_base.clone().or(base_candidate);
+    if let Some(dest) = base_dest {
+        std::fs::copy(&fresh_base, &dest)?;
+    }
+    if let (Some(b), Some(dest)) = (&oracle_bytes, &args.oracle_out) {
+        std::fs::write(dest, b)?;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    eprintln!(
+        "sync-ir: refreshed={} added={} removed={} kept_ir_edits={} pending_ir_units={} conflicts={} -> {}",
+        rep.refreshed.len(),
+        rep.added.len(),
+        rep.removed.len(),
+        rep.kept_edits.len(),
+        rep.pending.len(),
+        rep.conflicts.len(),
+        out.display()
+    );
+    for c in &rep.conflicts {
+        eprintln!("conflict (repository version kept, IR intent preserved): {c}");
+    }
+    Ok(EXIT_OK)
+}
+
+/// Directories and zips carry the baseline inside the package; single files keep a sidecar next to them.
+fn base_bytes_if_embedded<'a>(out: &std::path::Path, base: &'a [u8]) -> Option<&'a [u8]> {
+    let zip = out
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if zip || out.is_dir() {
+        Some(base)
+    } else {
+        None
+    }
 }
 
 async fn run_pack_ir_cmd(
@@ -752,6 +1030,24 @@ async fn run_pack_ir_cmd(
         model_id: model_id.clone(),
         encoder,
         blu_cache_path: args.cache_dir.as_ref().map(|d| d.join("blu_cache.redb")),
+        dev: if args.dev {
+            Some(context_bundler_core::pack_ir::dev_mode::DevPackOptions {
+                format: match args.format {
+                    DevFormatArg::Cbir2 => {
+                        context_bundler_core::pack_ir::dev_mode::DevFormat::Cbir2
+                    }
+                    DevFormatArg::Cbir1 => {
+                        context_bundler_core::pack_ir::dev_mode::DevFormat::Cbir1
+                    }
+                },
+                profile: args.profile.clone(),
+                include_primer: !args.no_primer,
+                strip_hashes: args.strip_hashes || args.format == DevFormatArg::Cbir2,
+                overlay: args.overlay.clone(),
+            })
+        } else {
+            None
+        },
     };
     let outcome = run_pack_ir(run).await.map_err(|e| match e {
         ContextBundlerError::CostCapExceeded(m) => ContextBundlerError::CostCapExceeded(m),

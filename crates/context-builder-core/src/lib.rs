@@ -7,11 +7,13 @@
 pub mod apply;
 pub mod assemble;
 pub mod compile;
+pub mod devmode;
 pub mod diff;
 pub mod error;
 pub mod failure;
 pub mod gates;
 pub mod mcp;
+pub mod mcp_dev;
 pub mod repair;
 pub mod sandbox;
 pub mod splice;
